@@ -1,21 +1,12 @@
-pub mod auth;
-
 use crate::outgoing_message::ConnectionId;
 use crate::outgoing_message::OutgoingError;
 use crate::outgoing_message::OutgoingMessage;
 use crate::outgoing_message::QueuedOutgoingMessage;
-#[cfg(unix)]
-use base64::Engine;
-#[cfg(unix)]
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use codex_app_server_protocol::JSONRPCErrorError;
 use codex_app_server_protocol::JSONRPCMessage;
-use codex_core::config::find_codex_home;
+use codex_app_server_protocol::RequestId;
 use codex_utils_absolute_path::AbsolutePathBuf;
-#[cfg(unix)]
-use sha2::Digest;
-#[cfg(unix)]
-use sha2::Sha256;
+use codex_utils_home_dir::find_codex_home;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
@@ -51,29 +42,34 @@ pub use remote_control::start_remote_control;
 pub use remote_control::take_remote_control_disabled_env;
 pub use stdio::start_stdio_connection;
 pub use unix_socket::AppServerStartupLock;
+pub use unix_socket::DaemonShutdownAccess;
+pub use unix_socket::DaemonSocketFileGuard;
 pub use unix_socket::acquire_app_server_startup_lock;
-pub use unix_socket::prepare_control_socket_path;
+pub use unix_socket::bind_private_daemon_socket;
 pub use unix_socket::start_control_socket_acceptor;
+pub use unix_socket::verified_local_daemon_socket;
 pub use websocket::start_websocket_acceptor;
 
+const INTERNAL_ERROR_CODE: i64 = -32603;
 const OVERLOADED_ERROR_CODE: i64 = -32001;
 
 const APP_SERVER_CONTROL_SOCKET_DIR_NAME: &str = "app-server-control";
 const APP_SERVER_CONTROL_SOCKET_FILE_NAME: &str = "app-server-control.sock";
 const APP_SERVER_STARTUP_LOCK_FILE_NAME: &str = "app-server-startup.lock";
-#[cfg(unix)]
-const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
+const DAEMON_RECOVERY_FILE_NAME: &str = "loaded-threads.json";
+
+pub fn daemon_recovery_file_path(codex_home: &Path) -> PathBuf {
+    codex_home
+        .join("app-server-daemon")
+        .join(DAEMON_RECOVERY_FILE_NAME)
+}
 
 pub fn app_server_control_socket_path(codex_home: &Path) -> std::io::Result<AbsolutePathBuf> {
-    let default_path = codex_home
-        .join(APP_SERVER_CONTROL_SOCKET_DIR_NAME)
-        .join(APP_SERVER_CONTROL_SOCKET_FILE_NAME);
-    let socket_path = if unix_socket_path_fits(&default_path) {
-        default_path
-    } else {
-        short_control_socket_path(codex_home)
-    };
-    AbsolutePathBuf::from_absolute_path(socket_path)
+    AbsolutePathBuf::from_absolute_path(
+        codex_home
+            .join(APP_SERVER_CONTROL_SOCKET_DIR_NAME)
+            .join(APP_SERVER_CONTROL_SOCKET_FILE_NAME),
+    )
 }
 
 pub fn app_server_startup_lock_path(codex_home: &Path) -> std::io::Result<AbsolutePathBuf> {
@@ -82,36 +78,6 @@ pub fn app_server_startup_lock_path(codex_home: &Path) -> std::io::Result<Absolu
             .join(APP_SERVER_CONTROL_SOCKET_DIR_NAME)
             .join(APP_SERVER_STARTUP_LOCK_FILE_NAME),
     )
-}
-
-#[cfg(unix)]
-fn unix_socket_path_fits(path: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-
-    path.as_os_str().as_bytes().len() < MAX_UNIX_SOCKET_PATH_BYTES
-}
-
-#[cfg(not(unix))]
-fn unix_socket_path_fits(_path: &Path) -> bool {
-    true
-}
-
-#[cfg(unix)]
-fn short_control_socket_path(codex_home: &Path) -> PathBuf {
-    use std::os::unix::ffi::OsStrExt;
-
-    let digest = Sha256::digest(codex_home.as_os_str().as_bytes());
-    let home_hash = URL_SAFE_NO_PAD.encode(&digest[..16]);
-    PathBuf::from("/tmp")
-        .join(format!("codex-app-server-control-{home_hash}"))
-        .join("control.sock")
-}
-
-#[cfg(not(unix))]
-fn short_control_socket_path(codex_home: &Path) -> PathBuf {
-    codex_home
-        .join(APP_SERVER_CONTROL_SOCKET_DIR_NAME)
-        .join(APP_SERVER_CONTROL_SOCKET_FILE_NAME)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -213,9 +179,12 @@ impl FromStr for AppServerTransport {
 
 #[derive(Debug)]
 pub enum TransportEvent {
+    /// Accepted on the managed local control socket, outside JSON-RPC.
+    DaemonShutdown,
     ConnectionOpened {
         connection_id: ConnectionId,
         origin: ConnectionOrigin,
+        auth: Option<crate::ConnectionAuth>,
         writer: mpsc::Sender<QueuedOutgoingMessage>,
         disconnect_sender: Option<CancellationToken>,
     },
@@ -242,21 +211,10 @@ fn next_connection_id() -> ConnectionId {
     ConnectionId(CONNECTION_ID_COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
-async fn forward_incoming_message(
-    transport_event_tx: &mpsc::Sender<TransportEvent>,
-    writer: &mpsc::Sender<QueuedOutgoingMessage>,
-    connection_id: ConnectionId,
-    payload: &str,
-) -> bool {
-    match serde_json::from_str::<JSONRPCMessage>(payload) {
-        Ok(message) => {
-            enqueue_incoming_message(transport_event_tx, writer, connection_id, message).await
-        }
-        Err(err) => {
-            error!("Failed to deserialize JSONRPCMessage: {err}");
-            true
-        }
-    }
+fn parse_incoming_message(payload: &str) -> Option<JSONRPCMessage> {
+    serde_json::from_str(payload)
+        .inspect_err(|err| error!("Failed to deserialize JSONRPCMessage: {err}"))
+        .ok()
 }
 
 async fn enqueue_incoming_message(
@@ -301,31 +259,47 @@ async fn enqueue_incoming_message(
 }
 
 fn serialize_outgoing_message(outgoing_message: OutgoingMessage) -> Option<String> {
-    let value = match serde_json::to_value(outgoing_message) {
-        Ok(value) => value,
-        Err(err) => {
-            error!("Failed to convert OutgoingMessage to JSON value: {err}");
-            return None;
-        }
-    };
-    match serde_json::to_string(&value) {
+    match serde_json::to_string(&outgoing_message) {
         Ok(json) => Some(json),
         Err(err) => {
             error!("Failed to serialize JSONRPCMessage: {err}");
-            None
+            let OutgoingMessage::Response(response) = outgoing_message else {
+                return None;
+            };
+            serde_json::to_string(&response_serialization_error(response.id, err))
+                .inspect_err(|err| error!("Failed to serialize JSONRPC error: {err}"))
+                .ok()
         }
     }
+}
+
+fn response_serialization_error(
+    request_id: RequestId,
+    err: impl std::fmt::Display,
+) -> OutgoingMessage {
+    OutgoingMessage::Error(OutgoingError {
+        id: request_id,
+        error: JSONRPCErrorError {
+            code: INTERNAL_ERROR_CODE,
+            message: format!("failed to serialize response: {err}"),
+            data: None,
+        },
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outgoing_message::OutgoingResponse;
+    use codex_app_server_protocol::ClientResponsePayload;
     use codex_app_server_protocol::ConfigWarningNotification;
     use codex_app_server_protocol::JSONRPCNotification;
     use codex_app_server_protocol::JSONRPCRequest;
     use codex_app_server_protocol::JSONRPCResponse;
     use codex_app_server_protocol::RequestId;
     use codex_app_server_protocol::ServerNotification;
+    use codex_app_server_protocol::ServerNotificationEnvelope;
+    use codex_app_server_protocol::ThreadArchiveResponse;
     use pretty_assertions::assert_eq;
     use serde_json::json;
     use tokio::time::Duration;
@@ -336,6 +310,86 @@ mod tests {
         assert_eq!(
             AppServerTransport::from_listen_url("off"),
             Ok(AppServerTransport::Off)
+        );
+    }
+
+    #[test]
+    fn serialize_outgoing_message_preserves_wire_shape() {
+        let message = OutgoingMessage::AppServerNotification(ServerNotificationEnvelope {
+            notification: ServerNotification::ConfigWarning(ConfigWarningNotification {
+                summary: "summary".to_string(),
+                details: None,
+                path: None,
+                range: None,
+            }),
+            emitted_at_ms: Some(1_234),
+        });
+
+        let json = serialize_outgoing_message(message).expect("message should serialize");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).expect("message should be valid JSON"),
+            json!({
+                "method": "configWarning",
+                "params": {
+                    "summary": "summary",
+                    "details": null,
+                },
+                "emittedAtMs": 1_234,
+            })
+        );
+    }
+
+    #[test]
+    fn serialize_typed_response_preserves_wire_shape() {
+        let message = OutgoingMessage::Response(OutgoingResponse {
+            id: RequestId::Integer(7),
+            result: Box::new(ClientResponsePayload::ThreadArchive(
+                ThreadArchiveResponse {},
+            )),
+        });
+
+        let json = serialize_outgoing_message(message).expect("message should serialize");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).expect("message should be valid JSON"),
+            json!({ "id": 7, "result": {} })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serialize_invalid_typed_response_returns_jsonrpc_error() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::path::PathBuf;
+
+        let codex_home =
+            AbsolutePathBuf::from_absolute_path(PathBuf::from(OsString::from_vec(vec![
+                b'/', b'b', b'a', b'd', 0xff,
+            ])))
+            .expect("non-UTF-8 Unix paths are valid absolute paths");
+        let message = OutgoingMessage::Response(OutgoingResponse {
+            id: RequestId::Integer(7),
+            result: Box::new(ClientResponsePayload::Initialize(
+                codex_app_server_protocol::InitializeResponse {
+                    user_agent: "codex-test-agent".to_string(),
+                    codex_home,
+                    platform_family: "unix".to_string(),
+                    platform_os: "linux".to_string(),
+                },
+            )),
+        });
+
+        let json = serialize_outgoing_message(message)
+            .expect("invalid response should serialize as a JSON-RPC error");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).expect("message should be valid JSON"),
+            json!({
+                "id": 7,
+                "error": {
+                    "code": -32603,
+                    "message": "failed to serialize response: path contains invalid UTF-8 characters",
+                }
+            })
         );
     }
 
@@ -488,14 +542,15 @@ mod tests {
 
         writer_tx
             .send(QueuedOutgoingMessage::new(
-                OutgoingMessage::AppServerNotification(ServerNotification::ConfigWarning(
-                    ConfigWarningNotification {
+                OutgoingMessage::AppServerNotification(ServerNotificationEnvelope {
+                    notification: ServerNotification::ConfigWarning(ConfigWarningNotification {
                         summary: "queued".to_string(),
                         details: None,
                         path: None,
                         range: None,
-                    },
-                )),
+                    }),
+                    emitted_at_ms: Some(1_234),
+                }),
             ))
             .await
             .expect("writer queue should accept first message");
@@ -529,6 +584,7 @@ mod tests {
                     "summary": "queued",
                     "details": null,
                 },
+                "emittedAtMs": 1_234,
             })
         );
     }

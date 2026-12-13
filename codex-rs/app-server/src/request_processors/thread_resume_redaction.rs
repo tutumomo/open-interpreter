@@ -1,5 +1,8 @@
+#[cfg(test)]
+use codex_app_server_protocol::GeneratedImageRef;
 use codex_app_server_protocol::McpToolCallResult;
 use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::Turn;
 use serde_json::Value as JsonValue;
 
@@ -7,34 +10,36 @@ use serde_json::Value as JsonValue;
 // image-generation payloads. Keep this response-only so persisted rollout
 // history, model resume history, and other APIs stay unchanged.
 const REDACTED_PAYLOAD: &str = "[redacted]";
-const CHATGPT_REMOTE_CLIENT_NAMES: &[&str] =
-    &["codex_chatgpt_android_remote", "codex_chatgpt_ios_remote"];
 
 pub(super) fn should_redact_thread_resume_payloads(client_name: Option<&str>) -> bool {
-    client_name.is_some_and(|client_name| CHATGPT_REMOTE_CLIENT_NAMES.contains(&client_name))
+    client_name.is_some_and(super::is_chatgpt_mobile_client)
 }
 
 pub(super) fn redact_thread_resume_payloads(turns: &mut [Turn]) {
     for turn in turns {
-        turn.items.retain_mut(|item| match item {
-            ThreadItem::McpToolCall {
-                arguments,
-                result,
-                error,
-                ..
-            } => {
-                *arguments = JsonValue::String(REDACTED_PAYLOAD.to_string());
-                if result.is_some() {
-                    *result = Some(Box::new(redacted_mcp_tool_call_result()));
-                }
-                if let Some(error) = error {
-                    error.message = REDACTED_PAYLOAD.to_string();
-                }
-                true
+        turn.items.retain_mut(retain_redacted_resume_item);
+    }
+}
+
+pub(super) fn retain_redacted_resume_item(item: &mut ThreadItem) -> bool {
+    match &mut item.payload {
+        ThreadItemPayload::McpToolCall {
+            arguments,
+            result,
+            error,
+            ..
+        } => {
+            *arguments = JsonValue::String(REDACTED_PAYLOAD.to_string());
+            if result.is_some() {
+                *result = Some(Box::new(redacted_mcp_tool_call_result()));
             }
-            ThreadItem::ImageGeneration(_) => false,
-            _ => true,
-        });
+            if let Some(error) = error {
+                error.message = REDACTED_PAYLOAD.to_string();
+            }
+            true
+        }
+        ThreadItemPayload::ImageGeneration(_) => false,
+        _ => true,
     }
 }
 
@@ -58,6 +63,7 @@ mod tests {
     use codex_app_server_protocol::McpToolCallStatus;
     use codex_app_server_protocol::SessionSource;
     use codex_app_server_protocol::Thread;
+    use codex_app_server_protocol::ThreadItem;
     use codex_app_server_protocol::ThreadStatus;
     use codex_app_server_protocol::TurnItemsView;
     use codex_app_server_protocol::TurnStatus;
@@ -68,15 +74,19 @@ mod tests {
     #[test]
     fn redacts_mcp_success_result_and_removes_image_generation() {
         let mut thread = test_thread(vec![
-            ThreadItem::AgentMessage {
+            ThreadItemPayload::AgentMessage {
+                moderation: None,
                 id: "agent-1".to_string(),
                 text: "kept".to_string(),
                 phase: None,
                 memory_citation: None,
+                delivery: None,
+                questions: None,
             },
-            ThreadItem::McpToolCall {
+            ThreadItemPayload::McpToolCall {
                 id: "mcp-1".to_string(),
                 server: "docs".to_string(),
+                environment_id: None,
                 tool: "lookup".to_string(),
                 status: McpToolCallStatus::Completed,
                 arguments: serde_json::json!({"secret":"argument"}),
@@ -85,11 +95,12 @@ mod tests {
                     link_id: Some("link_calendar".to_string()),
                     resource_uri: Some("ui://widget/lookup.html".to_string()),
                     app_name: Some("Calendar".to_string()),
-                    template_id: Some("calendar_template".to_string()),
                     action_name: Some("lookup".to_string()),
                 }),
                 mcp_app_resource_uri: Some("ui://widget/lookup.html".to_string()),
+                mcp_app_ui: None,
                 plugin_id: Some("sample@test".to_string()),
+                read_only_hint: None,
                 result: Some(Box::new(McpToolCallResult {
                     content: vec![serde_json::json!({
                         "type": "text",
@@ -101,32 +112,47 @@ mod tests {
                 error: None,
                 duration_ms: Some(8),
             },
-            ThreadItem::ImageGeneration(ImageGenerationItem {
+            ThreadItemPayload::ImageGeneration(ImageGenerationItem {
                 id: "ig-1".to_string(),
                 status: "completed".to_string(),
                 revised_prompt: Some("revised".to_string()),
-                result: "base64-result".to_string(),
+                image: GeneratedImageRef::Inline {
+                    result: "base64-result".to_string(),
+                },
+                transparent_background: None,
+                failure: None,
                 saved_path: Some(test_path_buf("/tmp/ig-1.png").abs()),
+                input_images: Vec::new(),
+                imagegen_request_id: None,
+                generation_id: None,
+                image_metadata: Default::default(),
             }),
         ]);
+        thread.turns[0].items[1].started_at_ms = Some(123);
+        thread.turns[0].items[2].started_at_ms = Some(456);
 
         redact_thread_resume_payloads(&mut thread.turns);
 
         assert_eq!(thread.turns[0].items.len(), 2);
+        assert_eq!(thread.turns[0].items[1].started_at_ms, Some(123));
         assert_eq!(
-            thread.turns[0].items[0],
-            ThreadItem::AgentMessage {
+            thread.turns[0].items[0].payload,
+            ThreadItemPayload::AgentMessage {
+                moderation: None,
                 id: "agent-1".to_string(),
                 text: "kept".to_string(),
                 phase: None,
                 memory_citation: None,
+                delivery: None,
+                questions: None,
             }
         );
         assert_eq!(
-            thread.turns[0].items[1],
-            ThreadItem::McpToolCall {
+            thread.turns[0].items[1].payload,
+            ThreadItemPayload::McpToolCall {
                 id: "mcp-1".to_string(),
                 server: "docs".to_string(),
+                environment_id: None,
                 tool: "lookup".to_string(),
                 status: McpToolCallStatus::Completed,
                 arguments: JsonValue::String(REDACTED_PAYLOAD.to_string()),
@@ -135,11 +161,12 @@ mod tests {
                     link_id: Some("link_calendar".to_string()),
                     resource_uri: Some("ui://widget/lookup.html".to_string()),
                     app_name: Some("Calendar".to_string()),
-                    template_id: Some("calendar_template".to_string()),
                     action_name: Some("lookup".to_string()),
                 }),
                 mcp_app_resource_uri: Some("ui://widget/lookup.html".to_string()),
+                mcp_app_ui: None,
                 plugin_id: Some("sample@test".to_string()),
+                read_only_hint: None,
                 result: Some(Box::new(redacted_mcp_tool_call_result())),
                 error: None,
                 duration_ms: Some(8),
@@ -149,15 +176,18 @@ mod tests {
 
     #[test]
     fn redacts_mcp_error_message() {
-        let mut thread = test_thread(vec![ThreadItem::McpToolCall {
+        let mut thread = test_thread(vec![ThreadItemPayload::McpToolCall {
             id: "mcp-1".to_string(),
             server: "docs".to_string(),
+            environment_id: None,
             tool: "lookup".to_string(),
             status: McpToolCallStatus::Failed,
             arguments: serde_json::json!({"secret":"argument"}),
             app_context: None,
             mcp_app_resource_uri: None,
+            mcp_app_ui: None,
             plugin_id: None,
+            read_only_hint: None,
             result: None,
             error: Some(McpToolCallError {
                 message: "secret error".to_string(),
@@ -168,16 +198,19 @@ mod tests {
         redact_thread_resume_payloads(&mut thread.turns);
 
         assert_eq!(
-            thread.turns[0].items[0],
-            ThreadItem::McpToolCall {
+            thread.turns[0].items[0].payload,
+            ThreadItemPayload::McpToolCall {
                 id: "mcp-1".to_string(),
                 server: "docs".to_string(),
+                environment_id: None,
                 tool: "lookup".to_string(),
                 status: McpToolCallStatus::Failed,
                 arguments: JsonValue::String(REDACTED_PAYLOAD.to_string()),
                 app_context: None,
                 mcp_app_resource_uri: None,
+                mcp_app_ui: None,
                 plugin_id: None,
+                read_only_hint: None,
                 result: None,
                 error: Some(McpToolCallError {
                     message: REDACTED_PAYLOAD.to_string(),
@@ -187,25 +220,36 @@ mod tests {
         );
     }
 
-    fn test_thread(items: Vec<ThreadItem>) -> Thread {
+    fn test_thread(items: Vec<ThreadItemPayload>) -> Thread {
         Thread {
+            originator: None,
+            environments: None,
             id: "thread-1".to_string(),
             extra: None,
             session_id: "session-1".to_string(),
             forked_from_id: None,
+            attached_to_thread_id: None,
             parent_thread_id: None,
             preview: "preview".to_string(),
             ephemeral: false,
+            section: None,
+            section_entered_at: None,
+            project_id: None,
+            daybreak_enabled: None,
+            daybreak_program_propagation_enrolled: None,
             history_mode: Default::default(),
             model_provider: "mock_provider".to_string(),
+            model: None,
+            reasoning_effort: None,
             created_at: 0,
             updated_at: 0,
             recency_at: Some(0),
             status: ThreadStatus::Idle,
             path: None,
-            cwd: test_path_buf("/tmp").abs(),
+            cwd: test_path_buf("/tmp").abs().into(),
             cli_version: "0.0.0".to_string(),
             source: SessionSource::Cli,
+            can_accept_direct_input: None,
             thread_source: None,
             agent_nickname: None,
             agent_role: None,
@@ -213,7 +257,9 @@ mod tests {
             name: None,
             turns: vec![Turn {
                 id: "turn-1".to_string(),
-                items,
+                client_turn_id: None,
+                root_turn_id: None,
+                items: items.into_iter().map(ThreadItem::untimed).collect(),
                 items_view: TurnItemsView::Full,
                 status: TurnStatus::Completed,
                 error: None,

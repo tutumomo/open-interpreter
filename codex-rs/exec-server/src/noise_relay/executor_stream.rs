@@ -4,30 +4,31 @@
 //! `NoiseTransport` because its send and receive nonces live in the same value;
 //! the mutex is never held across `.await`.
 
+use crate::relay::OutgoingFrame;
 use std::sync::Arc;
 use std::sync::Mutex;
+use tokio::sync::Semaphore;
 
 use tokio::sync::mpsc;
 use tokio::sync::watch;
+use tokio_util::task::TaskTracker;
 use tracing::warn;
 
 use crate::ExecServerError;
 use crate::connection::CHANNEL_CAPACITY;
-use crate::connection::JsonRpcConnection;
-use crate::connection::JsonRpcConnectionEvent;
-use crate::connection::JsonRpcTransport;
+use crate::noise_channel::NoiseChannelPublicKey;
 use crate::noise_channel::NoiseTransport;
-use crate::noise_relay::NOISE_RELAY_RESET_REASON;
-use crate::noise_relay::message_framing::JsonRpcMessageDecoder;
+use crate::noise_relay::message_framing::MessageDecoder;
 use crate::noise_relay::message_framing::NOISE_RECORD_PLAINTEXT_LEN;
-use crate::noise_relay::message_framing::frame_jsonrpc_message;
 use crate::noise_relay::ordered_ciphertext::OrderedCiphertextFrames;
+use crate::noise_relay::stream_handler::DirectNoiseAttachment;
+use crate::noise_relay::stream_handler::NoiseStreamConnection;
+use crate::noise_relay::stream_handler::NoiseStreamHandler;
 use crate::noise_relay::take_next_sequence;
 use crate::relay::encode_relay_message_frame;
 use crate::relay_proto::RelayData;
 use crate::relay_proto::RelayMessageFrame;
-use crate::server::ConnectionProcessor;
-use crate::telemetry::ConnectionTransport;
+use crate::telemetry::ExecutorRegistration;
 
 /// Identifies one completed virtual-stream instance.
 ///
@@ -39,29 +40,32 @@ pub(crate) struct ClosedNoiseVirtualStream {
     pub(crate) instance_id: u64,
 }
 
-/// One authenticated JSON-RPC stream carried by the executor's physical relay.
+/// One authenticated application stream carried by the executor's physical relay.
 ///
 /// Inbound delivery is intentionally nonblocking. An overloaded or abandoned
 /// stream fails independently instead of stalling every stream multiplexed over
 /// the same physical websocket.
-pub(crate) struct NoiseVirtualStream {
-    incoming_tx: mpsc::Sender<JsonRpcConnectionEvent>,
-    disconnected_tx: watch::Sender<bool>,
+pub(crate) struct NoiseVirtualStream<H: NoiseStreamHandler> {
+    incoming_tx: mpsc::Sender<H::Incoming>,
+    disconnected_tx: Arc<watch::Sender<bool>>,
     transport: Arc<Mutex<NoiseTransport>>,
     inbound_ciphertexts: OrderedCiphertextFrames,
-    inbound_decoder: JsonRpcMessageDecoder,
+    inbound_decoder: MessageDecoder,
     pub(crate) instance_id: u64,
 }
 
-impl NoiseVirtualStream {
-    pub(crate) fn disconnect(self, reason: Option<String>) {
+impl<H: NoiseStreamHandler> NoiseVirtualStream<H> {
+    pub(crate) fn disconnect(self) {
         let _ = self.disconnected_tx.send(true);
-        let _ = self
-            .incoming_tx
-            .try_send(JsonRpcConnectionEvent::Disconnected { reason });
     }
 
-    /// Reorder and decrypt one inbound record, then queue complete JSON-RPC messages.
+    // An ordinary disconnect consumes this value. A live entry only has
+    // its disconnect flag set when the session was taken over.
+    pub(crate) fn is_superseded(&self) -> bool {
+        *self.disconnected_tx.borrow()
+    }
+
+    /// Reorder and decrypt one record, then deliver complete payloads to the handler.
     /// This must stay nonblocking because all virtual streams share the read loop.
     pub(crate) fn receive_data(&mut self, data: RelayData) -> Result<(), ExecServerError> {
         for ciphertext in self.inbound_ciphertexts.push(data.seq, data.payload)? {
@@ -76,7 +80,7 @@ impl NoiseVirtualStream {
             };
             for message in self.inbound_decoder.push(&plaintext)? {
                 self.incoming_tx
-                    .try_send(JsonRpcConnectionEvent::Message(message))
+                    .try_send(H::decode(message)?)
                     .map_err(|_| {
                         ExecServerError::Protocol(
                             "Noise virtual stream inbound queue is full or closed".to_string(),
@@ -88,38 +92,51 @@ impl NoiseVirtualStream {
     }
 }
 
-/// Start JSON-RPC processing for a completed handshake.
+#[derive(Default)]
+pub(crate) struct NoiseStreamPeer {
+    pub(crate) executor_registration: Option<Arc<ExecutorRegistration>>,
+    pub(crate) direct_harness_key: Option<NoiseChannelPublicKey>,
+}
+
+/// Hand a completed handshake to its execution or forwarding owner.
 ///
 /// The returned value is the read half; the spawned task owns outbound framing
 /// and reports its instance ID on exit so stream-ID reuse is safe.
-pub(crate) fn spawn_noise_virtual_stream(
-    stream_id: String,
-    instance_id: u64,
-    processor: ConnectionProcessor,
-    physical_outgoing_tx: mpsc::Sender<Vec<u8>>,
+pub(crate) fn spawn_noise_virtual_stream<H: NoiseStreamHandler>(
+    instance: ClosedNoiseVirtualStream,
+    tasks: Option<&TaskTracker>,
+    handler: H,
+    physical_outgoing_tx: mpsc::Sender<OutgoingFrame>,
     closed_stream_tx: mpsc::Sender<ClosedNoiseVirtualStream>,
     transport: NoiseTransport,
-) -> NoiseVirtualStream {
-    let (json_outgoing_tx, mut json_outgoing_rx) = mpsc::channel(CHANNEL_CAPACITY);
+    peer: NoiseStreamPeer,
+) -> NoiseVirtualStream<H> {
+    let (outgoing_tx, mut outgoing_rx) = mpsc::channel(CHANNEL_CAPACITY);
     let (incoming_tx, incoming_rx) = mpsc::channel(CHANNEL_CAPACITY);
     let (disconnected_tx, disconnected_rx) = watch::channel(false);
+    let disconnected_tx = Arc::new(disconnected_tx);
     let transport = Arc::new(Mutex::new(transport));
     let writer_transport = Arc::clone(&transport);
-    let processor_stream_id = stream_id.clone();
-    let processor_closed_stream_tx = closed_stream_tx.clone();
-    let writer_stream_id = stream_id;
+    let owner_stream_id = instance.stream_id.clone();
+    let instance_id = instance.instance_id;
+    let owner_closed_stream_tx = closed_stream_tx.clone();
+    let writer_stream_id = instance.stream_id;
     let writer_task = tokio::spawn(async move {
+        // Queue at most one data record per stream in the shared FIFO.
+        // The next record can be prepared while the socket flushes this one.
+        let slot = Arc::new(Semaphore::new(1));
         let mut next_seq = 0u32;
-        'writer: while let Some(message) = json_outgoing_rx.recv().await {
-            // Each chunk becomes one Noise record and consumes one nonce.
-            let framed = match frame_jsonrpc_message(&message) {
-                Ok(framed) => framed,
+        'writer: while let Some(message) = outgoing_rx.recv().await {
+            let message = match H::encode(message) {
+                Ok(message) => message,
                 Err(error) => {
-                    warn!("failed to frame Noise virtual stream JSON-RPC payload: {error}");
+                    warn!("failed to encode Noise virtual stream payload: {error}");
                     break;
                 }
             };
-            for plaintext_record in framed.chunks(NOISE_RECORD_PLAINTEXT_LEN) {
+            // Each chunk becomes one Noise record and consumes one nonce.
+            let mut trace = message.trace;
+            for plaintext_record in message.framed.chunks(NOISE_RECORD_PLAINTEXT_LEN) {
                 let seq = match take_next_sequence(&mut next_seq) {
                     Ok(seq) => seq,
                     Err(error) => {
@@ -140,53 +157,68 @@ pub(crate) fn spawn_noise_virtual_stream(
                         break 'writer;
                     }
                 };
-                let frame = RelayMessageFrame::data(writer_stream_id.clone(), seq, ciphertext);
-                if physical_outgoing_tx
-                    .send(encode_relay_message_frame(&frame))
-                    .await
-                    .is_err()
-                {
+                let frame = RelayMessageFrame::data(
+                    writer_stream_id.clone(),
+                    seq,
+                    ciphertext,
+                    trace.take(),
+                );
+                let Ok(permit) = Arc::clone(&slot).acquire_owned().await else {
+                    break 'writer;
+                };
+                let outgoing = OutgoingFrame {
+                    encoded: encode_relay_message_frame(&frame),
+                    slot: Some(permit),
+                };
+                if physical_outgoing_tx.send(outgoing).await.is_err() {
                     break 'writer;
                 }
             }
         }
 
-        // The reset is best effort; the local close notification is not.
+        // The physical relay owns reset delivery and rejects stale instance IDs.
         let closed_stream = ClosedNoiseVirtualStream {
-            stream_id: writer_stream_id.clone(),
+            stream_id: writer_stream_id,
             instance_id,
         };
-        let reset =
-            RelayMessageFrame::reset(writer_stream_id, NOISE_RELAY_RESET_REASON.to_string());
-        let _ = physical_outgoing_tx.try_send(encode_relay_message_frame(&reset));
         let _ = closed_stream_tx.send(closed_stream).await;
     });
 
-    let connection = JsonRpcConnection {
-        outgoing_tx: json_outgoing_tx,
+    let connection = NoiseStreamConnection {
+        outgoing_tx,
         incoming_rx,
         disconnected_rx,
-        task_handles: vec![writer_task],
-        transport: JsonRpcTransport::Plain,
+        writer_task,
+        executor_registration: peer.executor_registration,
+        direct_attachment: peer
+            .direct_harness_key
+            .map(|harness_key| DirectNoiseAttachment {
+                harness_key,
+                detached: Default::default(),
+                disconnect: Arc::downgrade(&disconnected_tx),
+            }),
     };
-    tokio::spawn(async move {
-        processor
-            .run_connection(connection, ConnectionTransport::Relay)
-            .await;
-        let _ = processor_closed_stream_tx
+    let owner = async move {
+        handler.run_connection(connection).await;
+        let _ = owner_closed_stream_tx
             .send(ClosedNoiseVirtualStream {
-                stream_id: processor_stream_id,
+                stream_id: owner_stream_id,
                 instance_id,
             })
             .await;
-    });
+    };
+    if let Some(tasks) = tasks {
+        tasks.spawn(owner);
+    } else {
+        tokio::spawn(owner);
+    }
 
     NoiseVirtualStream {
         incoming_tx,
         disconnected_tx,
         transport,
         inbound_ciphertexts: OrderedCiphertextFrames::default(),
-        inbound_decoder: JsonRpcMessageDecoder::default(),
+        inbound_decoder: MessageDecoder::default(),
         instance_id,
     }
 }
@@ -194,3 +226,7 @@ pub(crate) fn spawn_noise_virtual_stream(
 #[cfg(test)]
 #[path = "executor_stream_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "forward_stream_tests.rs"]
+mod forward_tests;

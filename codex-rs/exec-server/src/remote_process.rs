@@ -8,9 +8,11 @@ use crate::ExecBackendFuture;
 use crate::ExecProcess;
 use crate::ExecProcessEventReceiver;
 use crate::ExecProcessFuture;
+use crate::ExecStartOptions;
 use crate::StartedExecProcess;
 use crate::client::LazyRemoteExecServerClient;
 use crate::client::Session;
+use crate::process::sandbox_type_from_protocol;
 use crate::protocol::ExecParams;
 use crate::protocol::ProcessSignal;
 use crate::protocol::ReadResponse;
@@ -34,19 +36,30 @@ impl RemoteProcess {
     async fn start(
         &self,
         params: ExecParams,
+        options: ExecStartOptions,
     ) -> Result<StartedExecProcess, crate::ExecServerError> {
         let client = self.client.get().await?;
-        let session = client.start_process(params).await?;
+        let session = client.start_process(params, options).await?;
+        let sandbox_type = sandbox_type_from_protocol(session.sandbox_type());
 
         Ok(StartedExecProcess {
             process: Arc::new(RemoteExecProcess { session }),
+            sandbox_type,
         })
     }
 }
 
 impl ExecBackend for RemoteProcess {
     fn start(&self, params: ExecParams) -> ExecBackendFuture<'_> {
-        Box::pin(RemoteProcess::start(self, params))
+        self.start_with_options(params, ExecStartOptions::default())
+    }
+
+    fn start_with_options(
+        &self,
+        params: ExecParams,
+        options: ExecStartOptions,
+    ) -> ExecBackendFuture<'_> {
+        Box::pin(RemoteProcess::start(self, params, options))
     }
 }
 
@@ -77,6 +90,10 @@ impl RemoteExecProcess {
 }
 
 impl ExecProcess for RemoteExecProcess {
+    fn exit_reported(&self) -> bool {
+        self.session.exit_reported()
+    }
+
     fn process_id(&self) -> &crate::ProcessId {
         self.session.process_id()
     }
@@ -109,10 +126,19 @@ impl ExecProcess for RemoteExecProcess {
     fn terminate(&self) -> ExecProcessFuture<'_, ()> {
         Box::pin(RemoteExecProcess::terminate(self))
     }
+
+    fn terminate_gracefully(&self) -> ExecProcessFuture<'_, ()> {
+        Box::pin(self.session.terminate_gracefully())
+    }
+
+    fn abandon_start(self: Arc<Self>) {
+        tokio::spawn(async move { self.session.abandon_start().await });
+    }
 }
 
 impl Drop for RemoteExecProcess {
     fn drop(&mut self) {
+        self.session.cancel_network_policy_decisions();
         let session = self.session.clone();
         tokio::spawn(async move {
             session.unregister().await;

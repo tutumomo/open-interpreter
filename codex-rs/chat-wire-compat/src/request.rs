@@ -3,8 +3,10 @@ use codex_api::OpenAiVerbosity;
 use codex_api::ResponsesApiRequest;
 use codex_api::TextControls;
 use codex_api::TextFormat;
+use codex_protocol::models::AudioReference;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputPayload;
+use codex_protocol::models::ImageReference;
 use codex_protocol::models::LocalShellAction;
 use codex_protocol::models::ReasoningItemContent;
 use codex_protocol::models::ResponseItem;
@@ -36,6 +38,13 @@ pub enum ToolOutputKind {
 
 pub type ToolKinds = HashMap<String, ToolOutputKind>;
 type OriginalFunctionNames = HashMap<(Option<String>, String), String>;
+
+#[cfg(test)]
+pub(crate) fn responses_api_tools(tools: Vec<Value>) -> codex_api::ResponsesApiTools {
+    let raw_tools =
+        serde_json::value::to_raw_value(&tools).expect("tool definitions should serialize");
+    codex_api::ResponsesApiTools::from(std::sync::Arc::from(raw_tools))
+}
 
 #[derive(Debug, Serialize)]
 pub(crate) struct ChatCompletionRequest {
@@ -104,27 +113,30 @@ pub(crate) struct ChatFunctionCall {
 pub(crate) fn convert_request(
     request: &ResponsesApiRequest,
 ) -> Result<(ChatCompletionRequest, ToolKinds), ApiError> {
-    let (tools, tool_kinds, original_function_names) =
-        convert_tools(request.tools.as_deref().unwrap_or_default())?;
+    let response_tools: Vec<Value> = request
+        .tools
+        .as_ref()
+        .map(|tools| serde_json::from_str(tools.as_raw_value().get()))
+        .transpose()
+        .map_err(|err| ApiError::InvalidRequest {
+            message: format!("failed to parse serialized tool definitions: {err}"),
+        })?
+        .unwrap_or_default();
+    let (tools, tool_kinds, original_function_names) = convert_tools(&response_tools)?;
     let mut messages = Vec::new();
-    if !request.instructions.trim().is_empty() {
-        messages.push(ChatMessage {
-            role: "system".to_string(),
-            content: Some(json!(request.instructions)),
-            reasoning_content: None,
-            tool_calls: None,
-            tool_call_id: None,
-        });
-    }
-
     let mut pending_reasoning_content: Option<String> = None;
     let mut pending_assistant_content: Option<Value> = None;
     let mut pending_tool_calls: Vec<ChatToolCall> = Vec::new();
+    // Responses histories can contain local context updates while tools are running. Chat
+    // Completions requires every result for an assistant tool-call group to appear before the
+    // next user message, so retain those context updates until the whole group is complete.
+    let mut pending_tool_call_ids: Vec<String> = Vec::new();
+    let mut deferred_messages: Vec<ChatMessage> = Vec::new();
     for item in &request.input {
         match item {
             ResponseItem::Message { role, content, .. } => {
                 let is_assistant = role == "assistant";
-                let converted_content = convert_message_content(content);
+                let converted_content = convert_message_content(content)?;
                 if is_assistant && chat_content_is_empty(&converted_content) {
                     continue;
                 }
@@ -135,19 +147,24 @@ pub(crate) fn convert_request(
                     );
                     continue;
                 }
-                flush_pending_assistant(
-                    &mut messages,
-                    &mut pending_reasoning_content,
-                    &mut pending_assistant_content,
-                    &mut pending_tool_calls,
-                );
-                messages.push(ChatMessage {
+                let message = ChatMessage {
                     role: chat_message_role(role).to_string(),
                     content: converted_content,
                     reasoning_content: None,
                     tool_calls: None,
                     tool_call_id: None,
-                });
+                };
+                if pending_tool_call_ids.is_empty() {
+                    flush_pending_assistant(
+                        &mut messages,
+                        &mut pending_reasoning_content,
+                        &mut pending_assistant_content,
+                        &mut pending_tool_calls,
+                    );
+                    messages.push(message);
+                } else {
+                    deferred_messages.push(message);
+                }
             }
             ResponseItem::FunctionCall {
                 name,
@@ -156,6 +173,7 @@ pub(crate) fn convert_request(
                 call_id,
                 ..
             } => {
+                pending_tool_call_ids.push(call_id.clone());
                 pending_tool_calls.push(ChatToolCall {
                     id: call_id.clone(),
                     type_: "function".to_string(),
@@ -175,6 +193,7 @@ pub(crate) fn convert_request(
                 input,
                 ..
             } => {
+                pending_tool_call_ids.push(call_id.clone());
                 pending_tool_calls.push(ChatToolCall {
                     id: call_id.clone(),
                     type_: "function".to_string(),
@@ -190,11 +209,12 @@ pub(crate) fn convert_request(
                 action,
                 ..
             } => {
-                let call_id = call_id.clone().or_else(|| id.clone()).ok_or_else(|| {
-                    ApiError::InvalidRequest {
+                let call_id = call_id
+                    .clone()
+                    .or_else(|| id.as_ref().map(ToString::to_string))
+                    .ok_or_else(|| ApiError::InvalidRequest {
                         message: "local_shell history item missing call id".to_string(),
-                    }
-                })?;
+                    })?;
                 let arguments = match action {
                     LocalShellAction::Exec(exec) => json!({
                         "command": exec.command,
@@ -203,6 +223,7 @@ pub(crate) fn convert_request(
                     })
                     .to_string(),
                 };
+                pending_tool_call_ids.push(call_id.clone());
                 pending_tool_calls.push(ChatToolCall {
                     id: call_id,
                     type_: "function".to_string(),
@@ -218,8 +239,10 @@ pub(crate) fn convert_request(
                 arguments,
                 ..
             } => {
+                let call_id = call_id.clone().unwrap_or_else(|| "tool_search".to_string());
+                pending_tool_call_ids.push(call_id.clone());
                 pending_tool_calls.push(ChatToolCall {
-                    id: call_id.clone().unwrap_or_else(|| "tool_search".to_string()),
+                    id: call_id,
                     type_: "function".to_string(),
                     function: ChatFunctionCall {
                         name: "tool_search".to_string(),
@@ -240,13 +263,13 @@ pub(crate) fn convert_request(
                     &mut pending_assistant_content,
                     &mut pending_tool_calls,
                 );
-                messages.push(ChatMessage {
-                    role: "tool".to_string(),
-                    content: Some(json!(tool_output_text(output))),
-                    reasoning_content: None,
-                    tool_calls: None,
-                    tool_call_id: Some(call_id.clone()),
-                });
+                push_function_call_output(
+                    &mut messages,
+                    &mut deferred_messages,
+                    &mut pending_tool_call_ids,
+                    call_id.as_deref(),
+                    tool_output_text(output),
+                );
             }
             ResponseItem::CustomToolCallOutput {
                 call_id, output, ..
@@ -257,13 +280,13 @@ pub(crate) fn convert_request(
                     &mut pending_assistant_content,
                     &mut pending_tool_calls,
                 );
-                messages.push(ChatMessage {
-                    role: "tool".to_string(),
-                    content: Some(json!(tool_output_text(output))),
-                    reasoning_content: None,
-                    tool_calls: None,
-                    tool_call_id: Some(call_id.clone()),
-                });
+                push_tool_output(
+                    &mut messages,
+                    &mut deferred_messages,
+                    &mut pending_tool_call_ids,
+                    call_id,
+                    tool_output_text(output),
+                );
             }
             ResponseItem::ToolSearchOutput {
                 call_id,
@@ -278,15 +301,14 @@ pub(crate) fn convert_request(
                     &mut pending_assistant_content,
                     &mut pending_tool_calls,
                 );
-                messages.push(ChatMessage {
-                    role: "tool".to_string(),
-                    content: Some(json!(tool_search_output_text(status, execution, tools))),
-                    reasoning_content: None,
-                    tool_calls: None,
-                    tool_call_id: Some(
-                        call_id.clone().unwrap_or_else(|| "tool_search".to_string()),
-                    ),
-                });
+                let call_id = call_id.clone().unwrap_or_else(|| "tool_search".to_string());
+                push_tool_output(
+                    &mut messages,
+                    &mut deferred_messages,
+                    &mut pending_tool_call_ids,
+                    &call_id,
+                    tool_search_output_text(status, execution, tools),
+                );
             }
             ResponseItem::Reasoning { content, .. } => {
                 if let Some(text) = reasoning_content_text(content.as_deref()) {
@@ -303,6 +325,7 @@ pub(crate) fn convert_request(
             | ResponseItem::Compaction { .. }
             | ResponseItem::CompactionTrigger { .. }
             | ResponseItem::ContextCompaction { .. }
+            | ResponseItem::ConfigurationUpdate { .. }
             | ResponseItem::Other => {}
         }
     }
@@ -312,6 +335,16 @@ pub(crate) fn convert_request(
         &mut pending_assistant_content,
         &mut pending_tool_calls,
     );
+    for call_id in pending_tool_call_ids {
+        messages.push(ChatMessage {
+            role: "tool".to_string(),
+            content: Some(json!("aborted")),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: Some(call_id),
+        });
+    }
+    messages.append(&mut deferred_messages);
     if let Some(reasoning_content) = pending_reasoning_content.take() {
         messages.push(ChatMessage {
             role: "assistant".to_string(),
@@ -343,6 +376,52 @@ pub(crate) fn convert_request(
     };
 
     Ok((chat_request, tool_kinds))
+}
+
+fn push_tool_output(
+    messages: &mut Vec<ChatMessage>,
+    deferred_messages: &mut Vec<ChatMessage>,
+    pending_tool_call_ids: &mut Vec<String>,
+    call_id: &str,
+    output: String,
+) {
+    messages.push(ChatMessage {
+        role: "tool".to_string(),
+        content: Some(json!(output)),
+        reasoning_content: None,
+        tool_calls: None,
+        tool_call_id: Some(call_id.to_string()),
+    });
+    pending_tool_call_ids.retain(|pending_call_id| pending_call_id != call_id);
+    if pending_tool_call_ids.is_empty() {
+        messages.append(deferred_messages);
+    }
+}
+
+fn push_function_call_output(
+    messages: &mut Vec<ChatMessage>,
+    deferred_messages: &mut Vec<ChatMessage>,
+    pending_tool_call_ids: &mut Vec<String>,
+    call_id: Option<&str>,
+    output: String,
+) {
+    if let Some(call_id) = call_id {
+        push_tool_output(
+            messages,
+            deferred_messages,
+            pending_tool_call_ids,
+            call_id,
+            output,
+        );
+    } else {
+        messages.push(ChatMessage {
+            role: "user".to_string(),
+            content: Some(json!(output)),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+        });
+    }
 }
 
 fn flush_pending_assistant(
@@ -422,42 +501,49 @@ fn chat_message_role(role: &str) -> &str {
     }
 }
 
-fn convert_message_content(content: &[ContentItem]) -> Option<Value> {
-    if content.is_empty() {
-        return None;
-    }
-
-    if content.len() == 1 {
-        match &content[0] {
-            ContentItem::InputText { text } | ContentItem::OutputText { text } => {
-                return Some(json!(text));
-            }
-            ContentItem::InputImage { image_url, .. } => {
-                return Some(json!([
-                    {
-                        "type": "image_url",
-                        "image_url": { "url": image_url }
-                    }
-                ]));
-            }
+fn convert_message_content(content: &[ContentItem]) -> Result<Option<Value>, ApiError> {
+    match content {
+        [] => return Ok(None),
+        [ContentItem::InputText { text } | ContentItem::OutputText { text, .. }] => {
+            return Ok(Some(json!(text)));
         }
+        _ => {}
     }
+    let parts = content
+        .iter()
+        .map(|item| match item {
+            ContentItem::InputText { text } | ContentItem::OutputText { text, .. } => Ok(json!({
+                "type": "text",
+                "text": text,
+            })),
+            ContentItem::InputImage { image, .. } => Ok(convert_image_content(image)),
+            ContentItem::InputAudio {
+                audio: AudioReference::Inline { audio_url },
+            } => Ok(json!({
+                "type": "input_audio",
+                "audio_url": audio_url,
+            })),
+            ContentItem::InputAudio {
+                audio: AudioReference::File { .. },
+            } => Err(ApiError::InvalidRequest {
+                message: "audio file references require the Responses transport".to_string(),
+            }),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(Value::Array(parts)))
+}
 
-    Some(Value::Array(
-        content
-            .iter()
-            .map(|item| match item {
-                ContentItem::InputText { text } | ContentItem::OutputText { text } => json!({
-                    "type": "text",
-                    "text": text,
-                }),
-                ContentItem::InputImage { image_url, .. } => json!({
-                    "type": "image_url",
-                    "image_url": { "url": image_url },
-                }),
-            })
-            .collect(),
-    ))
+fn convert_image_content(image: &ImageReference) -> Value {
+    match image {
+        ImageReference::Inline { image_url } => json!({
+            "type": "image_url",
+            "image_url": { "url": image_url },
+        }),
+        ImageReference::File { file_id } => json!({
+            "type": "file",
+            "file": { "file_id": file_id },
+        }),
+    }
 }
 
 fn tool_output_text(output: &FunctionCallOutputPayload) -> String {
@@ -814,31 +900,74 @@ fn verbosity_to_string(verbosity: OpenAiVerbosity) -> String {
 }
 
 #[cfg(test)]
+#[path = "request_adjacency_tests.rs"]
+mod request_adjacency_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use codex_api::TextFormatType;
+    use codex_protocol::ResponseItemId;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn missing_function_call_id_is_preserved_as_user_context() {
+        let mut messages = Vec::new();
+        let mut deferred_messages = Vec::new();
+        let mut pending_tool_call_ids = vec!["call-1".to_string()];
+
+        push_function_call_output(
+            &mut messages,
+            &mut deferred_messages,
+            &mut pending_tool_call_ids,
+            None,
+            "untracked external context".to_string(),
+        );
+
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(
+            messages[0].content,
+            Some(json!("untracked external context"))
+        );
+        assert_eq!(messages[0].tool_call_id, None);
+        assert_eq!(pending_tool_call_ids, vec!["call-1"]);
+    }
 
     #[test]
     fn convert_request_maps_messages_and_tools() {
         let request = ResponsesApiRequest {
             model: "gpt-5.2-codex".to_string(),
-            instructions: "be terse".to_string(),
-            input: vec![ResponseItem::Message {
-                id: None,
-                role: "user".to_string(),
-                content: vec![ContentItem::InputText {
-                    text: "hello".to_string(),
-                }],
-                phase: None,
-                internal_chat_message_metadata_passthrough: None,
-            }],
-            tools: Some(vec![json!({
+            input: vec![
+                ResponseItem::Message {
+                    encrypted_content: None,
+                    status: None,
+                    id: None,
+                    role: "system".to_string(),
+                    content: vec![ContentItem::InputText {
+                        text: "be terse".to_string(),
+                    }],
+                    phase: None,
+                    internal_chat_message_metadata_passthrough: None,
+                },
+                ResponseItem::Message {
+                    encrypted_content: None,
+                    status: None,
+                    id: None,
+                    role: "user".to_string(),
+                    content: vec![ContentItem::InputText {
+                        text: "hello".to_string(),
+                    }],
+                    phase: None,
+                    internal_chat_message_metadata_passthrough: None,
+                },
+            ],
+            tools: Some(responses_api_tools(vec![json!({
                 "type": "function",
                 "name": "shell_command",
                 "description": "Run a shell command",
                 "parameters": { "type": "object" }
-            })]),
+            })])),
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
             reasoning: None,
@@ -848,7 +977,10 @@ mod tests {
             include: Vec::new(),
             service_tier: None,
             prompt_cache_key: None,
+            prompt_cache_options: None,
             client_metadata: None,
+            access_programs: None,
+            request_country: Default::default(),
             text: None,
         };
 
@@ -866,11 +998,49 @@ mod tests {
     }
 
     #[test]
+    fn convert_message_content_preserves_inline_urls_and_file_ids() {
+        let inline = ContentItem::InputImage {
+            image: ImageReference::Inline {
+                image_url: "data:image/png;base64,abc".to_string(),
+            },
+            detail: None,
+        };
+        let file = ContentItem::InputImage {
+            image: ImageReference::File {
+                file_id: "file_123".to_string(),
+            },
+            detail: None,
+        };
+
+        assert_eq!(
+            convert_message_content(std::slice::from_ref(&inline)).expect("inline image"),
+            Some(json!([{
+                "type": "image_url",
+                "image_url": { "url": "data:image/png;base64,abc" },
+            }]))
+        );
+        assert_eq!(
+            convert_message_content(&[inline, file]).expect("image parts"),
+            Some(json!([
+                {
+                    "type": "image_url",
+                    "image_url": { "url": "data:image/png;base64,abc" },
+                },
+                {
+                    "type": "file",
+                    "file": { "file_id": "file_123" },
+                }
+            ]))
+        );
+    }
+
+    #[test]
     fn convert_request_maps_developer_messages_to_user_for_chat() {
         let request = ResponsesApiRequest {
             model: "deepseek-v4-flash".to_string(),
-            instructions: String::new(),
             input: vec![ResponseItem::Message {
+                encrypted_content: None,
+                status: None,
                 id: None,
                 role: "developer".to_string(),
                 content: vec![ContentItem::InputText {
@@ -879,7 +1049,7 @@ mod tests {
                 phase: None,
                 internal_chat_message_metadata_passthrough: None,
             }],
-            tools: Some(Vec::new()),
+            tools: Some(responses_api_tools(Vec::new())),
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
             reasoning: None,
@@ -889,7 +1059,10 @@ mod tests {
             include: Vec::new(),
             service_tier: None,
             prompt_cache_key: None,
+            prompt_cache_options: None,
             client_metadata: None,
+            access_programs: None,
+            request_country: Default::default(),
             text: None,
         };
 
@@ -904,9 +1077,10 @@ mod tests {
     fn convert_request_replays_reasoning_content_on_next_assistant_tool_call() {
         let request = ResponsesApiRequest {
             model: "deepseek-v4-flash".to_string(),
-            instructions: String::new(),
             input: vec![
                 ResponseItem::Message {
+                    encrypted_content: None,
+                    status: None,
                     id: None,
                     role: "user".to_string(),
                     content: vec![ContentItem::InputText {
@@ -916,7 +1090,7 @@ mod tests {
                     internal_chat_message_metadata_passthrough: None,
                 },
                 ResponseItem::Reasoning {
-                    id: Some(std::convert::identity("reasoning-1".to_string())),
+                    id: Some(ResponseItemId::with_suffix("rs", "1")),
                     summary: Vec::new(),
                     content: Some(vec![ReasoningItemContent::ReasoningText {
                         text: "I need to inspect the directory.".to_string(),
@@ -925,26 +1099,31 @@ mod tests {
                     internal_chat_message_metadata_passthrough: None,
                 },
                 ResponseItem::FunctionCall {
+                    encrypted_content: None,
+                    status: None,
                     id: None,
                     name: "shell".to_string(),
                     namespace: None,
                     arguments: json!({ "command": "ls" }).to_string(),
                     call_id: "call-1".to_string(),
+                    encrypted_function_args: None,
                     internal_chat_message_metadata_passthrough: None,
                 },
                 ResponseItem::FunctionCallOutput {
                     id: None,
-                    call_id: "call-1".to_string(),
+                    call_id: Some("call-1".to_string()),
+                    name: None,
+                    namespace: None,
                     output: FunctionCallOutputPayload::from_text("file.txt".to_string()),
                     internal_chat_message_metadata_passthrough: None,
                 },
             ],
-            tools: Some(vec![json!({
+            tools: Some(responses_api_tools(vec![json!({
                 "type": "function",
                 "name": "shell",
                 "description": "Run a command",
                 "parameters": { "type": "object" }
-            })]),
+            })])),
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
             reasoning: None,
@@ -954,7 +1133,10 @@ mod tests {
             include: Vec::new(),
             service_tier: None,
             prompt_cache_key: None,
+            prompt_cache_options: None,
             client_metadata: None,
+            access_programs: None,
+            request_country: Default::default(),
             text: None,
         };
 
@@ -976,16 +1158,18 @@ mod tests {
     fn convert_request_flattens_namespace_tools_and_preserves_output_mapping() {
         let request = ResponsesApiRequest {
             model: "gpt-5.2-codex".to_string(),
-            instructions: String::new(),
             input: vec![ResponseItem::FunctionCall {
+                encrypted_content: None,
+                status: None,
                 id: None,
                 name: "lookup_order".to_string(),
                 namespace: Some("mcp__demo__".to_string()),
                 arguments: json!({ "order_id": "ord_123" }).to_string(),
                 call_id: "call-lookup".to_string(),
+                encrypted_function_args: None,
                 internal_chat_message_metadata_passthrough: None,
             }],
-            tools: Some(vec![json!({
+            tools: Some(responses_api_tools(vec![json!({
                 "type": "namespace",
                 "name": "mcp__demo__",
                 "description": "Demo tools",
@@ -1004,7 +1188,7 @@ mod tests {
                         }
                     }
                 ]
-            })]),
+            })])),
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
             reasoning: None,
@@ -1014,7 +1198,10 @@ mod tests {
             include: Vec::new(),
             service_tier: None,
             prompt_cache_key: None,
+            prompt_cache_options: None,
             client_metadata: None,
+            access_programs: None,
+            request_country: Default::default(),
             text: None,
         };
 
@@ -1111,10 +1298,9 @@ mod tests {
     fn convert_request_replays_reasoning_content_past_empty_assistant_message() {
         let request = ResponsesApiRequest {
             model: "deepseek-v4-flash".to_string(),
-            instructions: String::new(),
             input: vec![
                 ResponseItem::Reasoning {
-                    id: Some(std::convert::identity("reasoning-1".to_string())),
+                    id: Some(ResponseItemId::with_suffix("rs", "1")),
                     summary: Vec::new(),
                     content: Some(vec![ReasoningItemContent::ReasoningText {
                         text: "Need to inspect files.".to_string(),
@@ -1123,29 +1309,36 @@ mod tests {
                     internal_chat_message_metadata_passthrough: None,
                 },
                 ResponseItem::Message {
+                    encrypted_content: None,
+                    status: None,
                     id: None,
                     role: "assistant".to_string(),
                     content: vec![ContentItem::OutputText {
+                        annotations: None,
+                        logprobs: None,
                         text: String::new(),
                     }],
                     phase: None,
                     internal_chat_message_metadata_passthrough: None,
                 },
                 ResponseItem::FunctionCall {
+                    encrypted_content: None,
+                    status: None,
                     id: None,
                     name: "Read".to_string(),
                     namespace: None,
                     arguments: json!({ "file_path": "/app/file.txt" }).to_string(),
                     call_id: "call-1".to_string(),
+                    encrypted_function_args: None,
                     internal_chat_message_metadata_passthrough: None,
                 },
             ],
-            tools: Some(vec![json!({
+            tools: Some(responses_api_tools(vec![json!({
                 "type": "function",
                 "name": "Read",
                 "description": "Read a file",
                 "parameters": { "type": "object" }
-            })]),
+            })])),
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
             reasoning: None,
@@ -1155,54 +1348,69 @@ mod tests {
             include: Vec::new(),
             service_tier: None,
             prompt_cache_key: None,
+            prompt_cache_options: None,
             client_metadata: None,
+            access_programs: None,
+            request_country: Default::default(),
             text: None,
         };
 
         let (chat, _) = convert_request(&request).expect("request should convert");
 
-        assert_eq!(chat.messages.len(), 1);
+        assert_eq!(chat.messages.len(), 2);
         assert_eq!(chat.messages[0].role, "assistant");
         assert_eq!(
             chat.messages[0].reasoning_content.as_deref(),
             Some("Need to inspect files.")
         );
         assert!(chat.messages[0].tool_calls.is_some());
+        assert_eq!(chat.messages[1].role, "tool");
+        assert_eq!(chat.messages[1].content, Some(json!("aborted")));
+        assert_eq!(chat.messages[1].tool_call_id.as_deref(), Some("call-1"));
     }
 
     #[test]
     fn convert_request_groups_parallel_tool_calls_with_reasoning_content() {
         let request = ResponsesApiRequest {
             model: "deepseek-v4-flash".to_string(),
-            instructions: String::new(),
             input: vec![
                 ResponseItem::FunctionCall {
+                    encrypted_content: None,
+                    status: None,
                     id: None,
                     name: "Read".to_string(),
                     namespace: None,
                     arguments: json!({ "file_path": "/app/legacy.py" }).to_string(),
                     call_id: "call-1".to_string(),
+                    encrypted_function_args: None,
                     internal_chat_message_metadata_passthrough: None,
                 },
                 ResponseItem::FunctionCall {
+                    encrypted_content: None,
+                    status: None,
                     id: None,
                     name: "Read".to_string(),
                     namespace: None,
                     arguments: json!({ "file_path": "/app/data.csv" }).to_string(),
                     call_id: "call-2".to_string(),
+                    encrypted_function_args: None,
                     internal_chat_message_metadata_passthrough: None,
                 },
                 ResponseItem::Message {
+                    encrypted_content: None,
+                    status: None,
                     id: None,
                     role: "assistant".to_string(),
                     content: vec![ContentItem::OutputText {
+                        annotations: None,
+                        logprobs: None,
                         text: String::new(),
                     }],
                     phase: None,
                     internal_chat_message_metadata_passthrough: None,
                 },
                 ResponseItem::Reasoning {
-                    id: Some(std::convert::identity("reasoning-1".to_string())),
+                    id: Some(ResponseItemId::with_suffix("rs", "1")),
                     summary: Vec::new(),
                     content: Some(vec![ReasoningItemContent::ReasoningText {
                         text: "Need to inspect both files.".to_string(),
@@ -1211,38 +1419,47 @@ mod tests {
                     internal_chat_message_metadata_passthrough: None,
                 },
                 ResponseItem::FunctionCall {
+                    encrypted_content: None,
+                    status: None,
                     id: None,
                     name: "Read".to_string(),
                     namespace: None,
                     arguments: json!({ "file_path": "/app/config.ini" }).to_string(),
                     call_id: "call-3".to_string(),
+                    encrypted_function_args: None,
                     internal_chat_message_metadata_passthrough: None,
                 },
                 ResponseItem::FunctionCallOutput {
                     id: None,
-                    call_id: "call-1".to_string(),
+                    call_id: Some("call-1".to_string()),
+                    name: None,
+                    namespace: None,
                     output: FunctionCallOutputPayload::from_text("legacy".to_string()),
                     internal_chat_message_metadata_passthrough: None,
                 },
                 ResponseItem::FunctionCallOutput {
                     id: None,
-                    call_id: "call-2".to_string(),
+                    call_id: Some("call-2".to_string()),
+                    name: None,
+                    namespace: None,
                     output: FunctionCallOutputPayload::from_text("data".to_string()),
                     internal_chat_message_metadata_passthrough: None,
                 },
                 ResponseItem::FunctionCallOutput {
                     id: None,
-                    call_id: "call-3".to_string(),
+                    call_id: Some("call-3".to_string()),
+                    name: None,
+                    namespace: None,
                     output: FunctionCallOutputPayload::from_text("config".to_string()),
                     internal_chat_message_metadata_passthrough: None,
                 },
             ],
-            tools: Some(vec![json!({
+            tools: Some(responses_api_tools(vec![json!({
                 "type": "function",
                 "name": "Read",
                 "description": "Read a file",
                 "parameters": { "type": "object" }
-            })]),
+            })])),
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
             reasoning: None,
@@ -1252,7 +1469,10 @@ mod tests {
             include: Vec::new(),
             service_tier: None,
             prompt_cache_key: None,
+            prompt_cache_options: None,
             client_metadata: None,
+            access_programs: None,
+            request_country: Default::default(),
             text: None,
         };
 
@@ -1274,10 +1494,9 @@ mod tests {
     fn convert_request_groups_assistant_text_with_following_tool_call() {
         let request = ResponsesApiRequest {
             model: "deepseek-v4-flash".to_string(),
-            instructions: String::new(),
             input: vec![
                 ResponseItem::Reasoning {
-                    id: Some(std::convert::identity("reasoning-1".to_string())),
+                    id: Some(ResponseItemId::with_suffix("rs", "1")),
                     summary: Vec::new(),
                     content: Some(vec![ReasoningItemContent::ReasoningText {
                         text: "Need one more directory listing.".to_string(),
@@ -1286,58 +1505,76 @@ mod tests {
                     internal_chat_message_metadata_passthrough: None,
                 },
                 ResponseItem::Message {
+                    encrypted_content: None,
+                    status: None,
                     id: None,
                     role: "assistant".to_string(),
                     content: vec![ContentItem::OutputText {
+                        annotations: None,
+                        logprobs: None,
                         text: "I will inspect the directory.".to_string(),
                     }],
                     phase: None,
                     internal_chat_message_metadata_passthrough: None,
                 },
                 ResponseItem::FunctionCall {
+                    encrypted_content: None,
+                    status: None,
                     id: None,
                     name: "Bash".to_string(),
                     namespace: None,
                     arguments: json!({ "command": "ls" }).to_string(),
                     call_id: "call-1".to_string(),
+                    encrypted_function_args: None,
                     internal_chat_message_metadata_passthrough: None,
                 },
                 ResponseItem::Message {
+                    encrypted_content: None,
+                    status: None,
                     id: None,
                     role: "assistant".to_string(),
                     content: vec![ContentItem::OutputText {
+                        annotations: None,
+                        logprobs: None,
                         text: " Then I will inspect hidden files.".to_string(),
                     }],
                     phase: None,
                     internal_chat_message_metadata_passthrough: None,
                 },
                 ResponseItem::FunctionCall {
+                    encrypted_content: None,
+                    status: None,
                     id: None,
                     name: "Bash".to_string(),
                     namespace: None,
                     arguments: json!({ "command": "ls -a" }).to_string(),
                     call_id: "call-2".to_string(),
+                    encrypted_function_args: None,
                     internal_chat_message_metadata_passthrough: None,
                 },
                 ResponseItem::FunctionCallOutput {
                     id: None,
-                    call_id: "call-1".to_string(),
+                    call_id: Some("call-1".to_string()),
+                    name: None,
+                    namespace: None,
                     output: FunctionCallOutputPayload::from_text("file.txt".to_string()),
                     internal_chat_message_metadata_passthrough: None,
                 },
                 ResponseItem::FunctionCallOutput {
                     id: None,
-                    call_id: "call-2".to_string(),
+                    call_id: Some("call-2".to_string()),
+                    name: None,
+                    namespace: None,
                     output: FunctionCallOutputPayload::from_text(".git".to_string()),
                     internal_chat_message_metadata_passthrough: None,
                 },
             ],
-            tools: Some(vec![json!({
+            tools: Some(responses_api_tools(vec![json!({
                 "type": "function",
                 "name": "Bash",
                 "description": "Run a command",
                 "parameters": { "type": "object" }
-            })]),
+            })])),
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
             reasoning: None,
@@ -1347,7 +1584,10 @@ mod tests {
             include: Vec::new(),
             service_tier: None,
             prompt_cache_key: None,
+            prompt_cache_options: None,
             client_metadata: None,
+            access_programs: None,
+            request_country: Default::default(),
             text: None,
         };
 
@@ -1374,9 +1614,9 @@ mod tests {
     fn convert_request_serializes_tool_search_outputs_into_tool_messages() {
         let request = ResponsesApiRequest {
             model: "gpt-5.2-codex".to_string(),
-            instructions: String::new(),
             input: vec![
                 ResponseItem::ToolSearchCall {
+                    encrypted_content: None,
                     id: None,
                     call_id: Some("search-1".to_string()),
                     status: Some("completed".to_string()),
@@ -1393,10 +1633,10 @@ mod tests {
                     internal_chat_message_metadata_passthrough: None,
                 },
             ],
-            tools: Some(vec![json!({
+            tools: Some(responses_api_tools(vec![json!({
                 "type": "tool_search",
                 "description": "Search available tools"
-            })]),
+            })])),
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
             reasoning: None,
@@ -1406,7 +1646,10 @@ mod tests {
             include: Vec::new(),
             service_tier: None,
             prompt_cache_key: None,
+            prompt_cache_options: None,
             client_metadata: None,
+            access_programs: None,
+            request_country: Default::default(),
             text: None,
         };
 
@@ -1439,8 +1682,9 @@ mod tests {
     fn convert_request_rebuilds_chat_completions_response_format() {
         let request = ResponsesApiRequest {
             model: "gpt-5.2-codex".to_string(),
-            instructions: String::new(),
             input: vec![ResponseItem::Message {
+                encrypted_content: None,
+                status: None,
                 id: None,
                 role: "user".to_string(),
                 content: vec![ContentItem::InputText {
@@ -1449,7 +1693,7 @@ mod tests {
                 phase: None,
                 internal_chat_message_metadata_passthrough: None,
             }],
-            tools: Some(Vec::new()),
+            tools: Some(responses_api_tools(Vec::new())),
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
             reasoning: None,
@@ -1459,7 +1703,10 @@ mod tests {
             include: Vec::new(),
             service_tier: None,
             prompt_cache_key: None,
+            prompt_cache_options: None,
             client_metadata: None,
+            access_programs: None,
+            request_country: Default::default(),
             text: Some(TextControls {
                 verbosity: None,
                 format: Some(TextFormat {

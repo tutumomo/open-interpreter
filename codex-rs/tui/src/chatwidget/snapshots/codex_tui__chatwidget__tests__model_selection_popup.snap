@@ -1,19 +1,19 @@
 ---
 source: tui/src/chatwidget/tests/popups_and_settings.rs
+assertion_line: 3361
 expression: popup
 ---
-  Select Provider
-  Choose a provider for the next chat.
+  Select Model and Effort
 
-  Filter providers
-› OpenAI (current)  Sign in with ChatGPT
-  Anthropic         Use ANTHROPIC_API_KEY or paste a key | Harness: claude-
-                    code
-  OpenRouter        Use OPENROUTER_API_KEY or paste a key
-  Groq              Use GROQ_API_KEY or paste a key
-  GitHub Models     Use GITHUB_TOKEN or paste a key
-  OpenCode Zen      Use OPENCODE_API_KEY or paste a key
-  OpenCode Go       Use OPENCODE_API_KEY or paste a key
-  GitHub Copilot    Use GITHUB_TOKEN or paste a key
+↑
+  5. GPT-6.1-Sol         Previous generation model for coding and everyday work.
+  6. GPT-6-Astra         Previous generation model for complex coding and
+                         professional work.
+  7. GPT-6-Sol           Legacy model for coding and everyday work.
+  8. GPT-6-Luna          Fast and affordable model for easier tasks.
+  9. GPT-5.6-Sol         Legacy model for coding and everyday work.
+      GPT-5.6-Terra      Legacy balanced model for agentic coding.
+      GPT-5.6-Luna       Legacy fast model for simpler tasks.
+›     GPT-5.5 (current)  Legacy coding model.
 
-  Type to filter • Enter to continue • Esc to dismiss
+  enter select · esc back

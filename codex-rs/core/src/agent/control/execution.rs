@@ -1,9 +1,13 @@
-use super::AgentControl;
-use codex_protocol::ThreadId;
+//! Tracks local running capacity and releases reservations through the shared guard.
+//! The local permit owns the running count; root and MAv1 turns remain unrestricted.
+
+use super::LocalAgentControl;
+use crate::agent::types::AgentExecutionGuard;
+use codex_protocol::error::AgentErrorContext;
 use codex_protocol::error::CodexErr;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::MultiAgentVersion;
-use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SessionSource;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -16,46 +20,17 @@ pub(super) struct AgentExecutionLimiter {
     max_threads: OnceLock<usize>,
 }
 
-pub(crate) struct AgentExecutionGuard {
+struct LocalExecutionPermit {
     limiter: Arc<AgentExecutionLimiter>,
 }
 
-impl Drop for AgentExecutionGuard {
+impl Drop for LocalExecutionPermit {
     fn drop(&mut self) {
         self.limiter.active.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-impl AgentControl {
-    pub(crate) async fn ensure_execution_capacity_for_op(
-        &self,
-        thread_id: ThreadId,
-        op: &Op,
-    ) -> CodexResult<()> {
-        self.ensure_execution_capacity_for_turn_start(thread_id, op_starts_turn(op))
-            .await
-    }
-
-    pub(super) async fn ensure_execution_capacity_for_turn_start(
-        &self,
-        thread_id: ThreadId,
-        starts_turn: bool,
-    ) -> CodexResult<()> {
-        if !starts_turn {
-            return Ok(());
-        }
-        let state = self.upgrade()?;
-        let thread = state.get_thread(thread_id).await?;
-        if thread.codex.session.active_turn.lock().await.is_some() {
-            return Ok(());
-        }
-        let config = thread.codex.session.get_config().await;
-        let multi_agent_version = thread
-            .multi_agent_version()
-            .unwrap_or_else(|| config.multi_agent_version_from_features());
-        self.ensure_execution_capacity(multi_agent_version, &thread.session_source)
-    }
-
+impl LocalAgentControl {
     pub(crate) fn ensure_execution_capacity(
         &self,
         multi_agent_version: MultiAgentVersion,
@@ -64,11 +39,19 @@ impl AgentControl {
         if !is_execution_limited(multi_agent_version, session_source) {
             return Ok(());
         }
-        let max_threads = self.agent_execution_limiter.max_threads();
-        if self.agent_execution_limiter.has_capacity() {
+        let limiter = &self.runtime.agent_execution_limiter;
+        let max_threads = self
+            .runtime
+            .subagent_limit_override()
+            .or_else(|| limiter.configured_limit())
+            .unwrap_or(usize::MAX);
+        if limiter.active.load(Ordering::Acquire) < max_threads {
             Ok(())
         } else {
-            Err(CodexErr::AgentLimitReached { max_threads })
+            Err(
+                CodexErr::new(CodexErrorDetails::AgentLimitReached { max_threads })
+                    .with_agent_context(AgentErrorContext::ExecutionCapacity),
+            )
         }
     }
 
@@ -78,7 +61,7 @@ impl AgentControl {
         session_source: &SessionSource,
     ) -> Option<AgentExecutionGuard> {
         is_execution_limited(multi_agent_version, session_source)
-            .then(|| Arc::clone(&self.agent_execution_limiter).guard())
+            .then(|| Arc::clone(&self.runtime.agent_execution_limiter).guard())
     }
 }
 
@@ -87,31 +70,21 @@ impl AgentExecutionLimiter {
         self.max_threads.get_or_init(|| max_threads);
     }
 
-    fn max_threads(&self) -> usize {
-        self.max_threads.get().copied().unwrap_or(usize::MAX)
-    }
-
-    fn has_capacity(&self) -> bool {
-        self.active.load(Ordering::Acquire) < self.max_threads()
+    pub(super) fn configured_limit(&self) -> Option<usize> {
+        self.max_threads.get().copied()
     }
 
     fn guard(self: Arc<Self>) -> AgentExecutionGuard {
         self.active.fetch_add(1, Ordering::AcqRel);
-        AgentExecutionGuard { limiter: self }
+        AgentExecutionGuard::new(LocalExecutionPermit { limiter: self })
     }
-}
-
-fn op_starts_turn(op: &Op) -> bool {
-    matches!(op, Op::UserInput { .. })
-        || matches!(op, Op::InterAgentCommunication { communication } if communication.trigger_turn)
 }
 
 fn is_execution_limited(
     multi_agent_version: MultiAgentVersion,
     session_source: &SessionSource,
 ) -> bool {
-    multi_agent_version == MultiAgentVersion::V2
-        && matches!(session_source, SessionSource::SubAgent(_))
+    multi_agent_version.uses_v2_runtime() && matches!(session_source, SessionSource::SubAgent(_))
 }
 
 #[cfg(test)]

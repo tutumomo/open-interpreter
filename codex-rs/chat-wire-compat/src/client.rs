@@ -3,7 +3,6 @@ use crate::request::convert_request;
 use crate::stream::spawn_chat_stream;
 use bytes::Bytes;
 use codex_api::ApiError;
-use codex_api::AuthProvider;
 use codex_api::Compression;
 use codex_api::Provider;
 use codex_api::RequestTelemetry;
@@ -26,10 +25,8 @@ use serde_json::Value;
 use std::sync::Arc;
 use tracing::instrument;
 
-/// Internal extra-header key carrying a per-request chat-completions upstream
-/// URL override. This never leaves the process as a real header; the compat
-/// client reads it to pick the upstream before building the provider request.
-pub const CHAT_WIRE_UPSTREAM_URL_HEADER: &str = "x-codex-chat-wire-upstream-url";
+// A retired internal header must not reach an external provider.
+const LEGACY_UPSTREAM_HEADER: &str = "x-codex-chat-wire-upstream-url";
 
 const OPENROUTER_DEFAULT_TOKEN_LIMIT: u64 = 1024;
 
@@ -73,26 +70,54 @@ impl<T: HttpTransport> ChatCompletionsCompatClient<T> {
         request: codex_api::ResponsesApiRequest,
         options: ResponsesOptions,
     ) -> Result<ResponseStream, ApiError> {
+        self.stream_request_with_observer(request, options, |_| {})
+            .await
+    }
+
+    pub async fn stream_request_with_observer(
+        &self,
+        request: codex_api::ResponsesApiRequest,
+        options: ResponsesOptions,
+        on_encoded: impl FnOnce(&Bytes),
+    ) -> Result<ResponseStream, ApiError> {
+        if request.access_programs.is_some() || !request.request_country.is_omitted() {
+            return Err(ApiError::InvalidRequest {
+                message: "request requires Responses-only routing controls".to_string(),
+            });
+        }
         let (body, tool_kinds) = convert_request(&request)?;
-        self.stream_chat_request_value(
+        self.stream_chat_request_value_with_observer(
             serde_json::to_value(body).map_err(|error| ApiError::Stream(error.to_string()))?,
             tool_kinds,
             options,
+            on_encoded,
         )
         .await
     }
 
+    #[cfg(test)]
+    async fn stream_chat_request_value(
+        &self,
+        body: Value,
+        tool_kinds: ToolKinds,
+        options: ResponsesOptions,
+    ) -> Result<ResponseStream, ApiError> {
+        self.stream_chat_request_value_with_observer(body, tool_kinds, options, |_| {})
+            .await
+    }
+
     #[instrument(
-        name = "chat_wire_compat.stream_chat_request_value",
+        name = "chat_wire_compat.stream_chat_request_value_with_observer",
         level = "info",
         skip_all,
         fields(http.method = "POST", api.path = "chat/completions")
     )]
-    pub async fn stream_chat_request_value(
+    async fn stream_chat_request_value_with_observer(
         &self,
         mut body: Value,
         tool_kinds: ToolKinds,
         options: ResponsesOptions,
+        on_encoded: impl FnOnce(&Bytes),
     ) -> Result<ResponseStream, ApiError> {
         let ResponsesOptions {
             session_id,
@@ -100,12 +125,16 @@ impl<T: HttpTransport> ChatCompletionsCompatClient<T> {
             session_source,
             mut extra_headers,
             compression,
+            tool_results,
             turn_state: _,
         } = options;
-        let provider_base_url = extra_headers
-            .get(CHAT_WIRE_UPSTREAM_URL_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or(self.provider.base_url.as_str());
+        if !tool_results.is_empty() {
+            return Err(ApiError::InvalidRequest {
+                message: "private tool results require the Responses transport".to_string(),
+            });
+        }
+        extra_headers.remove(LEGACY_UPSTREAM_HEADER);
+        let provider_base_url = self.provider.base_url.as_str();
         let is_openrouter = is_openrouter_base_url(provider_base_url);
 
         // Drop request fields that the target chat provider does not accept. Some
@@ -113,6 +142,9 @@ impl<T: HttpTransport> ChatCompletionsCompatClient<T> {
         // `prompt_cache_key`, deepseek-tui's `reasoning_content`) that strict
         // OpenAI-compatible upstreams like Groq reject outright.
         sanitize_chat_body_for_provider(&mut body, provider_base_url);
+        let encoded =
+            serde_json::to_vec(&body).map_err(|error| ApiError::Stream(error.to_string()))?;
+        on_encoded(&Bytes::from(encoded));
 
         if let Some(ref thread_id) = thread_id {
             insert_header(&mut extra_headers, "x-client-request-id", thread_id);
@@ -242,6 +274,14 @@ impl<T: HttpTransport> ChatCompletionsCompatClient<T> {
             make_request,
             |request, attempt| async move {
                 let start = std::time::Instant::now();
+                let request = self
+                    .auth
+                    .apply_auth(request)
+                    .await
+                    .map_err(TransportError::from)?;
+                if let Some(telemetry) = &self.request_telemetry {
+                    telemetry.on_dispatch();
+                }
                 let result = self.transport.execute(request).await;
                 if let Some(telemetry) = self.request_telemetry.as_ref() {
                     let (status, error) = match &result {
@@ -279,6 +319,14 @@ impl<T: HttpTransport> ChatCompletionsCompatClient<T> {
             make_request,
             |request, attempt| async move {
                 let start = std::time::Instant::now();
+                let request = self
+                    .auth
+                    .apply_auth(request)
+                    .await
+                    .map_err(TransportError::from)?;
+                if let Some(telemetry) = &self.request_telemetry {
+                    telemetry.on_dispatch();
+                }
                 let result = self.transport.stream(request).await;
                 if let Some(telemetry) = self.request_telemetry.as_ref() {
                     let (status, error) = match &result {
@@ -306,7 +354,6 @@ impl<T: HttpTransport> ChatCompletionsCompatClient<T> {
         if let Some(body) = body {
             request.body = Some(RequestBody::Json(body.clone()));
         }
-        add_auth_headers(self.auth.as_ref(), &mut request.headers);
         request
     }
 }
@@ -316,9 +363,17 @@ impl<T: HttpTransport> ChatCompletionsCompatClient<T> {
 /// for upstreams that don't support them keeps every harness working without
 /// changing behavior on the providers that rely on them.
 fn sanitize_chat_body_for_provider(body: &mut Value, base_url: &str) {
-    let host = base_url.to_ascii_lowercase();
-    let is_deepseek = host.contains("api.deepseek.com");
-    let is_openrouter = is_openrouter_base_url(&host);
+    // Gemini's OpenAI-compatible endpoint rejects `store`, including `false`.
+    if base_url.parse::<http::Uri>().ok().is_some_and(|uri| {
+        uri.host()
+            .is_some_and(|host| host.eq_ignore_ascii_case("generativelanguage.googleapis.com"))
+    }) && let Some(obj) = body.as_object_mut()
+    {
+        obj.remove("store");
+    }
+
+    let is_deepseek = provider_has_host(base_url, "api.deepseek.com");
+    let is_openrouter = is_openrouter_base_url(base_url);
 
     if is_deepseek && let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
         for message in messages {
@@ -336,7 +391,7 @@ fn sanitize_chat_body_for_provider(body: &mut Value, base_url: &str) {
     }
 
     // Groq's chat completions endpoint is strict about unknown fields.
-    let is_groq = host.contains("api.groq.com");
+    let is_groq = provider_has_host(base_url, "api.groq.com");
     if !is_groq {
         return;
     }
@@ -436,8 +491,15 @@ fn parse_openrouter_affordable_token_limit(body: &str) -> Option<u64> {
     (limit > 0).then_some(limit)
 }
 
+fn provider_has_host(base_url: &str, host: &str) -> bool {
+    base_url.parse::<http::Uri>().ok().is_some_and(|uri| {
+        uri.host()
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(host))
+    })
+}
+
 fn is_openrouter_base_url(base_url: &str) -> bool {
-    base_url.to_ascii_lowercase().contains("openrouter.ai")
+    provider_has_host(base_url, "openrouter.ai")
 }
 
 fn synthetic_sse_from_chat_completion_response(body: &[u8]) -> Result<String, ApiError> {
@@ -469,8 +531,31 @@ fn synthetic_sse_from_chat_completion_response(body: &[u8]) -> Result<String, Ap
         if let Some(reasoning_content) = message.get("reasoning_content") {
             delta.insert("reasoning_content".to_string(), reasoning_content.clone());
         }
+        if let Some(reasoning) = message.get("reasoning") {
+            delta.insert("reasoning".to_string(), reasoning.clone());
+        }
         if let Some(tool_calls) = message.get("tool_calls") {
-            delta.insert("tool_calls".to_string(), tool_calls.clone());
+            // Non-streaming tool calls have no index; assign each call its own
+            // position before handing these synthetic chunks to the stream parser.
+            let indexed_calls = match tool_calls {
+                Value::Array(calls) => Value::Array(
+                    calls
+                        .iter()
+                        .enumerate()
+                        .map(|(position, call)| {
+                            let mut call = call.clone();
+                            if let Some(object) = call.as_object_mut() {
+                                object
+                                    .entry("index")
+                                    .or_insert_with(|| Value::Number(position.into()));
+                            }
+                            call
+                        })
+                        .collect(),
+                ),
+                other => other.clone(),
+            };
+            delta.insert("tool_calls".to_string(), indexed_calls);
         }
         chunks.push(serde_json::json!({
             "id": id,
@@ -503,17 +588,16 @@ fn synthetic_sse_from_chat_completion_response(body: &[u8]) -> Result<String, Ap
     Ok(sse)
 }
 
-fn add_auth_headers(auth: &dyn AuthProvider, headers: &mut HeaderMap) {
-    auth.add_auth_headers(headers);
-}
-
 fn http_status(error: &TransportError) -> Option<http::StatusCode> {
     match error {
         TransportError::Http { status, .. } => Some(*status),
-        TransportError::RetryLimit
+        TransportError::Policy(_)
+        | TransportError::RetryLimit
         | TransportError::Timeout
+        | TransportError::Connection(_)
         | TransportError::Network(_)
-        | TransportError::Build(_) => None,
+        | TransportError::Build(_)
+        | TransportError::ResponseTooLarge { .. } => None,
     }
 }
 
@@ -546,6 +630,9 @@ fn subagent_header(source: &Option<codex_protocol::protocol::SessionSource>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::request::ToolOutputKind;
+    use codex_api::AuthError;
+    use codex_api::AuthProvider;
     use codex_api::Compression;
     use codex_api::OpenAiVerbosity;
     use codex_api::ResponsesApiRequest;
@@ -559,11 +646,20 @@ mod tests {
     use codex_protocol::models::ResponseItem;
     use codex_protocol::protocol::SessionSource;
     use codex_protocol::protocol::SubAgentSource;
+    use futures::StreamExt;
     use pretty_assertions::assert_eq;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::OnceLock;
     use std::time::Duration;
+
+    #[test]
+    fn response_too_large_has_no_http_status() {
+        assert_eq!(
+            http_status(&TransportError::ResponseTooLarge { max_bytes: 1 }),
+            None
+        );
+    }
 
     #[derive(Debug, Default)]
     struct RecordingTransport {
@@ -611,6 +707,7 @@ mod tests {
                     status: http::StatusCode::PAYMENT_REQUIRED,
                     url: Some("https://openrouter.ai/api/v1/chat/completions".to_string()),
                     headers: None,
+                    retry_after: None,
                     body: Some(
                         r#"{"error":{"message":"This endpoint requested up to 1024 tokens, but can only afford 140. Please try again with fewer max_tokens."}}"#
                             .to_string(),
@@ -628,8 +725,29 @@ mod tests {
 
     struct StaticAuth;
 
+    struct NonStreamingTransport {
+        body: Value,
+    }
+
+    impl HttpTransport for NonStreamingTransport {
+        async fn execute(&self, _req: Request) -> Result<Response, TransportError> {
+            Ok(Response {
+                status: http::StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: Bytes::from(self.body.to_string()),
+            })
+        }
+
+        async fn stream(
+            &self,
+            _req: Request,
+        ) -> Result<codex_client::StreamResponse, TransportError> {
+            unreachable!("non-streaming test only uses execute")
+        }
+    }
+
     impl AuthProvider for StaticAuth {
-        fn add_auth_headers(&self, headers: &mut HeaderMap) {
+        fn add_auth_headers(&self, headers: &mut HeaderMap) -> Result<(), AuthError> {
             headers.insert(
                 http::header::AUTHORIZATION,
                 "Bearer test-token".parse().expect("valid header value"),
@@ -638,6 +756,7 @@ mod tests {
                 "ChatGPT-Account-ID",
                 "acct_123".parse().expect("valid header value"),
             );
+            Ok(())
         }
     }
 
@@ -686,6 +805,56 @@ mod tests {
         assert_eq!(messages[0]["role"], "system");
         assert_eq!(messages[1]["role"], "user");
         assert_eq!(messages[2]["role"], "user");
+    }
+
+    #[test]
+    fn gemini_sanitizer_removes_only_store_for_exact_host() {
+        let expected = serde_json::json!({
+            "model": "gemini-2.5-pro",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": true,
+            "parallel_tool_calls": true,
+            "response_format": {"type": "json_object"}
+        });
+        for base_url in [
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "https://GENERATIVELANGUAGE.GOOGLEAPIS.COM/v1beta/openai",
+            "https://generativelanguage.googleapis.com:443/v1beta/openai/",
+        ] {
+            for store in [None, Some(false), Some(true)] {
+                let mut body = expected.clone();
+                if let Some(store) = store {
+                    body["store"] = Value::Bool(store);
+                }
+                sanitize_chat_body_for_provider(&mut body, base_url);
+                assert_eq!(body, expected, "base URL: {base_url}, store: {store:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn gemini_sanitizer_preserves_other_hosts_and_invalid_urls() {
+        let expected = serde_json::json!({
+            "model": "gemini-2.5-pro",
+            "messages": [{"role": "user", "content": "hello"}],
+            "store": false,
+            "stream": true
+        });
+        for base_url in [
+            "https://api.openai.com/v1",
+            "https://aiplatform.googleapis.com/v1",
+            "https://generativelanguage.googleapis.com.example.com/v1",
+            "https://example.com/generativelanguage.googleapis.com",
+            "https://generativelanguage.googleapis.com@example.com/v1",
+            "https://generativelanguage.googleapis.com\n/v1",
+            "https://[generativelanguage.googleapis.com/v1",
+            "/generativelanguage.googleapis.com/v1",
+            "",
+        ] {
+            let mut body = expected.clone();
+            sanitize_chat_body_for_provider(&mut body, base_url);
+            assert_eq!(body, expected, "base URL: {base_url:?}");
+        }
     }
 
     #[test]
@@ -774,6 +943,7 @@ mod tests {
             status: http::StatusCode::PAYMENT_REQUIRED,
             url: None,
             headers: None,
+            retry_after: None,
             body: Some(
                 r#"{"error":{"message":"requested up to 1,024 tokens, but can only afford 140"}}"#
                     .to_string(),
@@ -820,20 +990,51 @@ mod tests {
         assert!(sse.contains("\"id\":\"bash:0\""));
     }
 
+    #[test]
+    fn synthetic_sse_preserves_both_reasoning_fields() {
+        for message in [
+            serde_json::json!({"reasoning": "think"}),
+            serde_json::json!({"reasoning_content": "think"}),
+            serde_json::json!({"reasoning_content": "preferred", "reasoning": "fallback"}),
+            serde_json::json!({"reasoning_content": null, "reasoning": "fallback"}),
+            serde_json::json!({"reasoning_content": "", "reasoning": "fallback"}),
+        ] {
+            let body = serde_json::json!({
+                "choices": [{"index": 0, "message": message, "finish_reason": "stop"}]
+            });
+            let sse = synthetic_sse_from_chat_completion_response(
+                &serde_json::to_vec(&body).expect("response JSON"),
+            )
+            .expect("synthetic SSE");
+            let first = sse
+                .lines()
+                .next()
+                .expect("first event")
+                .strip_prefix("data: ")
+                .expect("SSE data");
+            let chunk: serde_json::Value = serde_json::from_str(first).expect("chunk JSON");
+            assert_eq!(chunk["choices"][0]["delta"], message);
+        }
+    }
+
     fn test_request() -> ResponsesApiRequest {
         ResponsesApiRequest {
             model: "gpt-5.2-codex".to_string(),
-            instructions: "be terse".to_string(),
-            input: vec![ResponseItem::Message {
-                id: None,
-                role: "user".to_string(),
-                content: vec![ContentItem::InputText {
-                    text: "hello".to_string(),
-                }],
-                phase: None,
-                internal_chat_message_metadata_passthrough: None,
-            }],
-            tools: Some(Vec::new()),
+            input: [("system", "be terse"), ("user", "hello")]
+                .into_iter()
+                .map(|(role, text)| ResponseItem::Message {
+                    id: None,
+                    encrypted_content: None,
+                    status: None,
+                    role: role.to_string(),
+                    content: vec![ContentItem::InputText {
+                        text: text.to_string(),
+                    }],
+                    phase: None,
+                    internal_chat_message_metadata_passthrough: None,
+                })
+                .collect(),
+            tools: Some(crate::request::responses_api_tools(Vec::new())),
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
             reasoning: None,
@@ -843,12 +1044,105 @@ mod tests {
             include: Vec::new(),
             service_tier: None,
             prompt_cache_key: None,
+            prompt_cache_options: None,
             client_metadata: None,
+            access_programs: None,
+            request_country: Default::default(),
             text: Some(TextControls {
                 verbosity: Some(OpenAiVerbosity::Low),
                 format: None,
             }),
         }
+    }
+
+    #[tokio::test]
+    async fn stream_request_omits_store_for_effective_gemini_upstream() {
+        let gemini_url = "https://generativelanguage.googleapis.com/v1beta/openai";
+        let other_url = "https://example.com/v1";
+        for (base_url, upstream_url, expected_store) in [
+            (gemini_url, None, None),
+            (other_url, None, Some(false)),
+            (other_url, Some(gemini_url), Some(false)),
+            (gemini_url, Some(other_url), None),
+        ] {
+            let client = ChatCompletionsCompatClient::new(
+                RecordingTransport::default(),
+                Provider {
+                    base_url: base_url.to_string(),
+                    ..test_provider()
+                },
+                Arc::new(StaticAuth),
+            );
+            let mut options = ResponsesOptions::default();
+            if let Some(upstream_url) = upstream_url {
+                options.extra_headers.insert(
+                    LEGACY_UPSTREAM_HEADER,
+                    upstream_url.parse().expect("valid upstream header"),
+                );
+            }
+            let request = ResponsesApiRequest {
+                model: "gemini-2.5-pro".to_string(),
+                ..test_request()
+            };
+            let _stream = client
+                .stream_request(request, options)
+                .await
+                .expect("chat request should stream");
+            let recorded = client
+                .transport
+                .last_request
+                .lock()
+                .expect("recorded request");
+            let request = recorded.as_ref().expect("recorded request");
+            assert!(!request.headers.contains_key(LEGACY_UPSTREAM_HEADER));
+            let body = request
+                .body
+                .as_ref()
+                .and_then(RequestBody::json)
+                .expect("chat request JSON body");
+            let mut expected = serde_json::json!({
+                "model": "gemini-2.5-pro",
+                "messages": [
+                    {"role": "system", "content": "be terse"},
+                    {"role": "user", "content": "hello"}
+                ],
+                "stream": true,
+                "tool_choice": "auto",
+                "parallel_tool_calls": true,
+                "verbosity": "low"
+            });
+            if let Some(store) = expected_store {
+                expected["store"] = Value::Bool(store);
+            }
+            assert_eq!(
+                body, &expected,
+                "base URL: {base_url}, upstream: {upstream_url:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_auth_does_not_dispatch_chat_request() {
+        struct RefusedAuth;
+        impl AuthProvider for RefusedAuth {
+            fn add_auth_headers(&self, _headers: &mut HeaderMap) -> Result<(), AuthError> {
+                Err(AuthError::Build("fixture auth refusal".to_string()))
+            }
+        }
+
+        let client = ChatCompletionsCompatClient::new(
+            RecordingTransport::default(),
+            test_provider(),
+            Arc::new(RefusedAuth),
+        );
+        let result = client
+            .stream_request(test_request(), ResponsesOptions::default())
+            .await;
+        assert!(matches!(
+            result,
+            Err(ApiError::Transport(TransportError::Build(_)))
+        ));
+        assert!(client.transport.last_request.lock().unwrap().is_none());
     }
 
     #[tokio::test]
@@ -873,6 +1167,7 @@ mod tests {
                     session_source: Some(session_source),
                     extra_headers: HeaderMap::new(),
                     compression: Compression::None,
+                    tool_results: Vec::new(),
                     turn_state: Some(Arc::new(OnceLock::new())),
                 },
             )
@@ -947,6 +1242,7 @@ mod tests {
                     session_source: None,
                     extra_headers: HeaderMap::new(),
                     compression: Compression::None,
+                    tool_results: Vec::new(),
                     turn_state: Some(Arc::new(OnceLock::new())),
                 },
             )
@@ -967,5 +1263,69 @@ mod tests {
             .expect("second json body");
         assert_eq!(first_body["max_tokens"], serde_json::json!(1024));
         assert_eq!(second_body["max_tokens"], serde_json::json!(140));
+    }
+
+    #[tokio::test]
+    async fn non_streaming_response_keeps_parallel_tool_calls_separate() {
+        let response = serde_json::json!({
+            "id": "chatcmpl-parallel",
+            "model": "gpt-4.1",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant", "content": null,
+                    "tool_calls": [
+                        {"id": "call_ls", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}},
+                        {"id": "call_pwd", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"pwd\"}"}}
+                    ]
+                }
+            }]
+        });
+        let client = ChatCompletionsCompatClient::new(
+            NonStreamingTransport { body: response },
+            test_provider(),
+            Arc::new(StaticAuth),
+        );
+        let body = serde_json::json!({
+            "model": "gpt-4.1",
+            "messages": [{"role": "user", "content": "list and print cwd"}],
+        });
+        let stream = client
+            .stream_chat_request_value(
+                body,
+                HashMap::from([("bash".to_string(), ToolOutputKind::Function)]),
+                ResponsesOptions {
+                    session_id: None,
+                    thread_id: None,
+                    session_source: None,
+                    extra_headers: HeaderMap::new(),
+                    compression: Compression::None,
+                    tool_results: Vec::new(),
+                    turn_state: Some(Arc::new(OnceLock::new())),
+                },
+            )
+            .await
+            .expect("non-streaming request should succeed");
+        let calls = stream
+            .filter_map(|event| async move {
+                match event.expect("chat stream event") {
+                    codex_api::ResponseEvent::OutputItemDone(ResponseItem::FunctionCall {
+                        call_id,
+                        arguments,
+                        ..
+                    }) => Some((call_id, arguments)),
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(
+            calls,
+            vec![
+                ("call_ls".to_string(), r#"{"command":"ls"}"#.to_string()),
+                ("call_pwd".to_string(), r#"{"command":"pwd"}"#.to_string()),
+            ]
+        );
     }
 }

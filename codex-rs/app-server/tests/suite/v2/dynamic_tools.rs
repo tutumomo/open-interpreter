@@ -1,9 +1,11 @@
 use anyhow::Context;
 use anyhow::Result;
+use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
 use app_test_support::create_final_assistant_message_sse_response;
 use app_test_support::create_mock_responses_server_sequence_unchecked;
 use app_test_support::to_response;
+use app_test_support::write_models_cache_with_models;
 use codex_app_server_protocol::DynamicToolCallOutputContentItem;
 use codex_app_server_protocol::DynamicToolCallParams;
 use codex_app_server_protocol::DynamicToolCallResponse;
@@ -14,31 +16,41 @@ use codex_app_server_protocol::DynamicToolNamespaceTool;
 use codex_app_server_protocol::DynamicToolSpec;
 use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::ItemStartedNotification;
+use codex_app_server_protocol::JSONRPCErrorError;
 use codex_app_server_protocol::JSONRPCNotification;
 use codex_app_server_protocol::JSONRPCResponse;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ServerRequest;
-use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::ThreadItemPayload;
+use codex_app_server_protocol::ThreadReadResponse;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::UserInput as V2UserInput;
+use codex_features::Feature;
 use codex_protocol::models::DEFAULT_IMAGE_DETAIL;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::FunctionCallOutputPayload;
+use codex_protocol::models::ImageReference;
+use codex_protocol::openai_models::InputModality;
+use core_test_support::load_default_config_for_test;
 use core_test_support::responses;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
-use std::path::Path;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::timeout;
 use wiremock::MockServer;
 
+#[path = "dynamic_tool_audio_tests.rs"]
+mod audio;
+
 const TINY_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+const INLINE_AUDIO_DATA_URL: &str = "data:audio/wav;base64,YXVkaW8=";
+const INVALID_AUDIO_URL_ERROR: &str = "audio URLs must use an inline data URL";
 const REMOTE_IMAGE_URL_ERROR: &str =
     "remote image URLs are not supported; use an inline data URL instead";
 
@@ -50,12 +62,67 @@ const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
+async fn goal_deferral_preserves_client_tool_search() -> Result<()> {
+    let server = responses::start_mock_server().await;
+    let mock = responses::mount_sse_once(&server, responses::sse_completed("resp-1")).await;
+    let home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri())
+        .with_model("gpt-5.5")
+        .disable_feature(Feature::Collab)
+        .with_extra_config("[features.tool_registry]\nerror_on_tool_collisions = true")
+        .write(home.path())?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .without_managed_config()
+        .build_initialized()
+        .await?;
+    let thread = app
+        .start_thread(ThreadStartParams {
+            dynamic_tools: Some(vec![DynamicToolSpec::Function(DynamicToolFunctionSpec {
+                name: "tool_search".into(),
+                description: "Search the client's tools".into(),
+                input_schema: json!({"type": "object", "properties": {}}),
+                output_schema: None,
+                defer_loading: false,
+            })]),
+            ..Default::default()
+        })
+        .await?;
+    app.start_turn_and_wait_for_completion(TurnStartParams {
+        thread_id: thread.thread.id,
+        input: vec![V2UserInput::Text {
+            text: "Find a tool.".into(),
+            text_elements: vec![],
+        }],
+        ..Default::default()
+    })
+    .await?;
+    let request = mock.single_request().body_json();
+    let tools = request["tools"].as_array().expect("initial tools");
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool["type"] == "function" && tool["name"] == "tool_search")
+    );
+    assert!(
+        responses::namespace_child_tool(&request, "message_user", "request_user_input").is_some()
+    );
+    for name in ["create_goal", "get_goal", "update_goal"] {
+        assert!(
+            responses::namespace_child_tool(&request, "goals", name).is_some(),
+            "missing {name}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn thread_start_normalizes_legacy_dynamic_tools_into_model_request() -> Result<()> {
     let responses = vec![create_final_assistant_message_sse_response("Done")?];
     let server = create_mock_responses_server_sequence_unchecked(responses).await;
 
     let codex_home = TempDir::new()?;
-    create_config_toml(codex_home.path(), &server.uri())?;
+    MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
 
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
@@ -173,7 +240,7 @@ async fn thread_start_rejects_hidden_dynamic_tools_without_namespace() -> Result
     let server = MockServer::start().await;
 
     let codex_home = TempDir::new()?;
-    create_config_toml(codex_home.path(), &server.uri())?;
+    MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
 
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
@@ -189,6 +256,7 @@ async fn thread_start_rejects_hidden_dynamic_tools_without_namespace() -> Result
             "properties": {},
             "additionalProperties": false,
         }),
+        output_schema: None,
         defer_loading: true,
     });
 
@@ -215,7 +283,7 @@ async fn thread_start_rejects_invalid_dynamic_tool_inputs() -> Result<()> {
     let server = MockServer::start().await;
 
     let codex_home = TempDir::new()?;
-    create_config_toml(codex_home.path(), &server.uri())?;
+    MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
 
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
@@ -361,7 +429,7 @@ async fn dynamic_tool_call_round_trip_sends_text_content_items_to_model() -> Res
     let server = create_mock_responses_server_sequence_unchecked(responses).await;
 
     let codex_home = TempDir::new()?;
-    create_config_toml(codex_home.path(), &server.uri())?;
+    MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
 
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
@@ -394,12 +462,14 @@ async fn dynamic_tool_call_round_trip_sends_text_content_items_to_model() -> Res
                 name: tool_name.to_string(),
                 description: "Demo dynamic tool".to_string(),
                 input_schema: input_schema.clone(),
+                output_schema: None,
                 defer_loading: false,
             }),
             DynamicToolNamespaceTool::Function(DynamicToolFunctionSpec {
                 name: "lookup_status".to_string(),
                 description: "Look up ticket status".to_string(),
                 input_schema: status_schema.clone(),
+                output_schema: None,
                 defer_loading: false,
             }),
         ],
@@ -442,7 +512,7 @@ async fn dynamic_tool_call_round_trip_sends_text_content_items_to_model() -> Res
     let started = wait_for_dynamic_tool_started(&mut mcp, call_id).await?;
     assert_eq!(started.thread_id, thread_id);
     assert_eq!(started.turn_id, turn_id.clone());
-    let ThreadItem::DynamicToolCall {
+    let ThreadItemPayload::DynamicToolCall {
         id,
         namespace,
         tool,
@@ -451,7 +521,7 @@ async fn dynamic_tool_call_round_trip_sends_text_content_items_to_model() -> Res
         content_items,
         success,
         duration_ms,
-    } = started.item
+    } = started.item.payload
     else {
         panic!("expected dynamic tool call item");
     };
@@ -476,6 +546,9 @@ async fn dynamic_tool_call_round_trip_sends_text_content_items_to_model() -> Res
     };
 
     let expected = DynamicToolCallParams {
+        supported_result_format: Some(
+            codex_app_server_protocol::DynamicToolResultFormat::StructuredContent,
+        ),
         thread_id: thread_id.clone(),
         turn_id: turn_id.clone(),
         call_id: call_id.to_string(),
@@ -498,7 +571,7 @@ async fn dynamic_tool_call_round_trip_sends_text_content_items_to_model() -> Res
     let completed = wait_for_dynamic_tool_completed(&mut mcp, call_id).await?;
     assert_eq!(completed.thread_id, thread_id);
     assert_eq!(completed.turn_id, turn_id);
-    let ThreadItem::DynamicToolCall {
+    let ThreadItemPayload::DynamicToolCall {
         id,
         namespace,
         tool,
@@ -507,7 +580,7 @@ async fn dynamic_tool_call_round_trip_sends_text_content_items_to_model() -> Res
         content_items,
         success,
         duration_ms,
-    } = completed.item
+    } = completed.item.payload
     else {
         panic!("expected dynamic tool call item");
     };
@@ -591,7 +664,12 @@ async fn start_function_dynamic_tool_call(call_id: &str) -> Result<PendingDynami
     let server = create_mock_responses_server_sequence_unchecked(response_sequence).await;
 
     let codex_home = TempDir::new()?;
-    create_config_toml(codex_home.path(), &server.uri())?;
+    MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
+    let config = load_default_config_for_test(&codex_home).await;
+    let mut model_info =
+        codex_core::test_support::construct_model_info_offline("mock-model", &config);
+    model_info.input_modalities.push(InputModality::Audio);
+    write_models_cache_with_models(codex_home.path(), vec![model_info]).await?;
 
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
@@ -610,6 +688,7 @@ async fn start_function_dynamic_tool_call(call_id: &str) -> Result<PendingDynami
             "required": ["city"],
             "additionalProperties": false,
         }),
+        output_schema: None,
         defer_loading: false,
     });
 
@@ -661,6 +740,9 @@ async fn start_function_dynamic_tool_call(call_id: &str) -> Result<PendingDynami
     };
 
     let params = DynamicToolCallParams {
+        supported_result_format: Some(
+            codex_app_server_protocol::DynamicToolResultFormat::StructuredContent,
+        ),
         thread_id,
         turn_id,
         call_id: call_id.to_string(),
@@ -678,9 +760,211 @@ async fn start_function_dynamic_tool_call(call_id: &str) -> Result<PendingDynami
     })
 }
 
+#[test_case::test_case(false; "dedup_disabled")]
+#[test_case::test_case(true; "dedup_enabled")]
+#[tokio::test]
+async fn dynamic_tool_code_mode_round_trip_decodes_wire_results_and_errors(
+    dedup: bool,
+) -> Result<()> {
+    let server = responses::start_mock_server().await;
+    let script = r#"
+const keys = ["native", "content-items", "tool-error", "request-error", "malformed"];
+const results = await Promise.all(keys.map(key => tools.lookup({ key })));
+text(results[0]);
+text(results[2]);
+text(JSON.stringify(results));
+"#;
+    responses::mount_sse_once(
+        &server,
+        responses::sse(vec![
+            responses::ev_response_created("resp-1"),
+            responses::ev_custom_tool_call("cell", "exec", script),
+            responses::ev_completed("resp-1"),
+        ]),
+    )
+    .await;
+    let follow_up = responses::mount_sse_once(
+        &server,
+        create_final_assistant_message_sse_response("Done")?,
+    )
+    .await;
+
+    let home = TempDir::new()?;
+    let config = MockResponsesConfig::new(&server.uri()).enable_feature(Feature::CodeModeOnly);
+    if dedup {
+        config.enable_feature(Feature::CodeModeMcpResultDedup)
+    } else {
+        config.disable_feature(Feature::CodeModeMcpResultDedup)
+    }
+    .write(home.path())?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized()
+        .await?;
+    let thread = app
+        .start_thread(ThreadStartParams {
+            dynamic_tools: Some(vec![DynamicToolSpec::Function(DynamicToolFunctionSpec {
+                name: "lookup".to_owned(),
+                description: "Look up a value.".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {"key": {"type": "string"}},
+                    "required": ["key"],
+                    "additionalProperties": false
+                }),
+                output_schema: None,
+                defer_loading: false,
+            })]),
+            ..Default::default()
+        })
+        .await?
+        .thread;
+    let start_id = app
+        .send_turn_start_request(TurnStartParams {
+            thread_id: thread.id.clone(),
+            input: vec![V2UserInput::Text {
+                text: "Run the lookups.".to_owned(),
+                text_elements: Vec::new(),
+            }],
+            ..Default::default()
+        })
+        .await?;
+    let _: TurnStartResponse = app.read_response(start_id).await?;
+
+    let structured = json!({"threads": [{"id":"🌿", "attributes":[{}, [], "\n\""]}]});
+    let content_items_text = r#"{"threads":[]}"#;
+    let mut native_call_id = None;
+    for _ in 0..5 {
+        let ServerRequest::DynamicToolCall { request_id, params } = timeout(
+            DEFAULT_READ_TIMEOUT,
+            app.read_stream_until_request_message(),
+        )
+        .await??
+        else {
+            anyhow::bail!("expected a dynamic tool request");
+        };
+        let result = match params.arguments["key"].as_str() {
+            Some("native") => {
+                native_call_id = Some(params.call_id);
+                json!({"success":true, "structuredContent": structured})
+            }
+            Some("content-items") => json!({
+                "success":true, "contentItems":[{"type": "inputText", "text": content_items_text}],
+                "_meta": {"client":"extension"}
+            }),
+            Some("tool-error") => json!({"success":false, "errorMessage": "History unavailable"}),
+            Some("request-error") => {
+                app.send_error(
+                    request_id,
+                    JSONRPCErrorError {
+                        code: -32000,
+                        message: "Client disconnected".to_owned(),
+                        data: None,
+                    },
+                )
+                .await?;
+                continue;
+            }
+            Some("malformed") => {
+                json!({"success":true, "contentItems":[], "structuredContent": {}})
+            }
+            key => anyhow::bail!("unexpected lookup key {key:?}"),
+        };
+        app.send_response(request_id, result).await?;
+    }
+
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        app.read_stream_until_notification_message("turn/completed"),
+    )
+    .await??;
+    let body = follow_up.single_request().body_json();
+    let output = body["input"]
+        .as_array()
+        .context("expected request input")?
+        .iter()
+        .find(|item| item["type"] == "custom_tool_call_output" && item["call_id"] == "cell")
+        .context("expected executed Code Mode cell")?;
+    let printed = output["output"]
+        .as_array()
+        .context("expected Code Mode output content")?
+        .iter()
+        .filter_map(|part| part["text"].as_str())
+        .filter_map(|text| serde_json::from_str::<Value>(text).ok())
+        .collect::<Vec<_>>();
+    let error = |message: &str| {
+        json!({
+            "content": [{"type": "text", "text": message}], "isError": true,
+        })
+    };
+    let native = json!({
+        "content": [{"type": "text", "text": structured.to_string()}],
+        "structuredContent": structured, "isError": false,
+    });
+    let printed_native = if dedup {
+        json!({"structuredContent": structured, "isError": false})
+    } else {
+        native.clone()
+    };
+    assert_eq!(
+        printed,
+        vec![
+            printed_native,
+            error("History unavailable"),
+            json!([
+                native,
+                content_items_text,
+                error("History unavailable"),
+                "dynamic tool request failed",
+                error("dynamic tool response was invalid"),
+            ]),
+        ],
+    );
+
+    let read_id = app
+        .send_request(
+            "thread/read",
+            Some(json!({
+                "threadId": thread.id, "includeTurns": true
+            })),
+        )
+        .await?;
+    let saved: ThreadReadResponse = app.read_response(read_id).await?;
+    let native_call_id = native_call_id.context("expected native tool request")?;
+    let saved_output = saved
+        .thread
+        .turns
+        .into_iter()
+        .flat_map(|turn| turn.items)
+        .find_map(|item| {
+            if let ThreadItemPayload::DynamicToolCall {
+                id,
+                success,
+                content_items,
+                ..
+            } = item.payload
+                && id == native_call_id
+            {
+                return Some((success, content_items));
+            }
+            None
+        })
+        .context("expected saved dynamic tool call")?;
+    assert_eq!(
+        saved_output,
+        (
+            Some(true),
+            Some(vec![DynamicToolCallOutputContentItem::InputText {
+                text: structured.to_string()
+            }])
+        )
+    );
+    Ok(())
+}
+
 /// Ensures dynamic tool call responses can include structured content items.
 #[tokio::test]
-async fn dynamic_tool_call_round_trip_sends_content_items_to_model() -> Result<()> {
+async fn dynamic_tool_call_round_trip_handles_content_items() -> Result<()> {
     let call_id = "dyn-call-items-1";
     let PendingDynamicToolCall {
         mut mcp,
@@ -696,22 +980,22 @@ async fn dynamic_tool_call_round_trip_sends_content_items_to_model() -> Result<(
         DynamicToolCallOutputContentItem::InputImage {
             image_url: TINY_PNG_DATA_URL.to_string(),
         },
+        DynamicToolCallOutputContentItem::InputAudio {
+            audio_url: INLINE_AUDIO_DATA_URL.to_string(),
+        },
     ];
-    let content_items = response_content_items
-        .clone()
-        .into_iter()
-        .map(|item| match item {
-            DynamicToolCallOutputContentItem::InputText { text } => {
-                FunctionCallOutputContentItem::InputText { text }
-            }
-            DynamicToolCallOutputContentItem::InputImage { image_url } => {
-                FunctionCallOutputContentItem::InputImage {
-                    image_url,
-                    detail: Some(DEFAULT_IMAGE_DETAIL),
-                }
-            }
-        })
-        .collect::<Vec<FunctionCallOutputContentItem>>();
+    let model_content_items = vec![
+        FunctionCallOutputContentItem::InputText {
+            text: "dynamic-ok".to_string(),
+        },
+        FunctionCallOutputContentItem::InputImage {
+            image: ImageReference::Inline {
+                image_url: TINY_PNG_DATA_URL.to_string(),
+            },
+            detail: Some(DEFAULT_IMAGE_DETAIL),
+        },
+        FunctionCallOutputContentItem::inline_audio(INLINE_AUDIO_DATA_URL.to_string()),
+    ];
     let response = DynamicToolCallResponse {
         content_items: response_content_items,
         success: true,
@@ -722,12 +1006,12 @@ async fn dynamic_tool_call_round_trip_sends_content_items_to_model() -> Result<(
     let completed = wait_for_dynamic_tool_completed(&mut mcp, call_id).await?;
     assert_eq!(completed.thread_id, params.thread_id);
     assert_eq!(completed.turn_id, params.turn_id);
-    let ThreadItem::DynamicToolCall {
+    let ThreadItemPayload::DynamicToolCall {
         status,
         content_items: completed_content_items,
         success,
         ..
-    } = completed.item
+    } = completed.item.payload
     else {
         panic!("expected dynamic tool call item");
     };
@@ -740,6 +1024,9 @@ async fn dynamic_tool_call_round_trip_sends_content_items_to_model() -> Result<(
             },
             DynamicToolCallOutputContentItem::InputImage {
                 image_url: TINY_PNG_DATA_URL.to_string(),
+            },
+            DynamicToolCallOutputContentItem::InputAudio {
+                audio_url: INLINE_AUDIO_DATA_URL.to_string(),
             },
         ])
     );
@@ -767,6 +1054,10 @@ async fn dynamic_tool_call_round_trip_sends_content_items_to_model() -> Result<(
                 "type": "input_image",
                 "image_url": TINY_PNG_DATA_URL,
                 "detail": "high"
+            },
+            {
+                "type": "input_audio",
+                "audio_url": INLINE_AUDIO_DATA_URL
             }
         ])
     );
@@ -777,12 +1068,12 @@ async fn dynamic_tool_call_round_trip_sends_content_items_to_model() -> Result<(
         .context("expected function_call_output in follow-up request")?;
     assert_eq!(
         payload.body,
-        FunctionCallOutputBody::ContentItems(content_items.clone())
+        FunctionCallOutputBody::ContentItems(model_content_items.clone())
     );
     assert_eq!(payload.success, None);
     assert_eq!(
         serde_json::to_string(&payload)?,
-        serde_json::to_string(&content_items)?
+        serde_json::to_string(&model_content_items)?
     );
 
     Ok(())
@@ -810,12 +1101,12 @@ async fn dynamic_tool_remote_image_response_becomes_model_visible_error() -> Res
     let completed = wait_for_dynamic_tool_completed(&mut mcp, call_id).await?;
     assert_eq!(completed.thread_id, params.thread_id);
     assert_eq!(completed.turn_id, params.turn_id);
-    let ThreadItem::DynamicToolCall {
+    let ThreadItemPayload::DynamicToolCall {
         status,
         content_items,
         success,
         ..
-    } = completed.item
+    } = completed.item.payload
     else {
         panic!("expected dynamic tool call item");
     };
@@ -840,6 +1131,62 @@ async fn dynamic_tool_remote_image_response_becomes_model_visible_error() -> Res
         .find_map(|body| function_call_output_raw_output(body, call_id))
         .context("expected function_call_output output in follow-up request")?;
     assert_eq!(output, json!(REMOTE_IMAGE_URL_ERROR));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn dynamic_tool_remote_audio_response_becomes_model_visible_error() -> Result<()> {
+    let call_id = "dyn-call-remote-audio";
+    let PendingDynamicToolCall {
+        mut mcp,
+        server,
+        request_id,
+        params,
+    } = start_function_dynamic_tool_call(call_id).await?;
+
+    let response = DynamicToolCallResponse {
+        content_items: vec![DynamicToolCallOutputContentItem::InputAudio {
+            audio_url: "https://example.com/tool.wav".to_string(),
+        }],
+        success: true,
+    };
+    mcp.send_response(request_id, serde_json::to_value(response)?)
+        .await?;
+
+    let completed = wait_for_dynamic_tool_completed(&mut mcp, call_id).await?;
+    assert_eq!(completed.thread_id, params.thread_id);
+    assert_eq!(completed.turn_id, params.turn_id);
+    let ThreadItemPayload::DynamicToolCall {
+        status,
+        content_items,
+        success,
+        ..
+    } = completed.item.payload
+    else {
+        panic!("expected dynamic tool call item");
+    };
+    assert_eq!(status, DynamicToolCallStatus::Failed);
+    assert_eq!(
+        content_items,
+        Some(vec![DynamicToolCallOutputContentItem::InputText {
+            text: INVALID_AUDIO_URL_ERROR.to_string(),
+        }])
+    );
+    assert_eq!(success, Some(false));
+
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_notification_message("turn/completed"),
+    )
+    .await??;
+
+    let output = responses_bodies(&server)
+        .await?
+        .iter()
+        .find_map(|body| function_call_output_raw_output(body, call_id))
+        .context("expected function_call_output output in follow-up request")?;
+    assert_eq!(output, json!(INVALID_AUDIO_URL_ERROR));
 
     Ok(())
 }
@@ -902,7 +1249,8 @@ async fn wait_for_dynamic_tool_started(
             continue;
         };
         let started: ItemStartedNotification = serde_json::from_value(params)?;
-        if matches!(&started.item, ThreadItem::DynamicToolCall { id, .. } if id == call_id) {
+        if matches!(&started.item.payload, ThreadItemPayload::DynamicToolCall { id, .. } if id == call_id)
+        {
             return Ok(started);
         }
     }
@@ -922,31 +1270,9 @@ async fn wait_for_dynamic_tool_completed(
             continue;
         };
         let completed: ItemCompletedNotification = serde_json::from_value(params)?;
-        if matches!(&completed.item, ThreadItem::DynamicToolCall { id, .. } if id == call_id) {
+        if matches!(&completed.item.payload, ThreadItemPayload::DynamicToolCall { id, .. } if id == call_id)
+        {
             return Ok(completed);
         }
     }
-}
-
-fn create_config_toml(codex_home: &Path, server_uri: &str) -> std::io::Result<()> {
-    let config_toml = codex_home.join("config.toml");
-    std::fs::write(
-        config_toml,
-        format!(
-            r#"
-model = "mock-model"
-approval_policy = "never"
-sandbox_mode = "read-only"
-
-model_provider = "mock_provider"
-
-[model_providers.mock_provider]
-name = "Mock provider for test"
-base_url = "{server_uri}/v1"
-wire_api = "responses"
-request_max_retries = 0
-stream_max_retries = 0
-"#
-        ),
-    )
 }

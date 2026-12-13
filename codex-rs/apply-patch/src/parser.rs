@@ -82,36 +82,32 @@ pub enum Hunk {
 }
 
 impl Hunk {
+    /// The source path and, for a move, its destination.
+    pub(crate) fn paths(&self) -> (&Path, Option<&Path>) {
+        match self {
+            Hunk::AddFile { path, .. } | Hunk::DeleteFile { path } => (path, None),
+            Hunk::UpdateFile {
+                path, move_path, ..
+            } => (path, move_path.as_deref()),
+        }
+    }
+
     pub fn resolve_path(&self, cwd: &PathUri) -> Result<PathUri, PathUriParseError> {
-        let path = match self {
-            Hunk::UpdateFile { path, .. } => path,
-            Hunk::AddFile { .. } | Hunk::DeleteFile { .. } => self.path(),
-        };
-        cwd.join(&path.to_string_lossy())
+        let (source, _) = self.paths();
+        cwd.join(&source.to_string_lossy())
     }
 
     /// Returns the path affected by this hunk, using the move destination for rename hunks.
     pub fn path(&self) -> &Path {
-        match self {
-            Hunk::AddFile { path, .. } => path,
-            Hunk::DeleteFile { path } => path,
-            Hunk::UpdateFile {
-                move_path: Some(path),
-                ..
-            } => path,
-            Hunk::UpdateFile {
-                path,
-                move_path: None,
-                ..
-            } => path,
-        }
+        let (source, destination) = self.paths();
+        destination.unwrap_or(source)
     }
 }
 
 #[cfg(test)]
 use Hunk::*;
 
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, Default, PartialEq, Clone)]
 pub struct UpdateFileChunk {
     /// A single line of context used to narrow down the position of the chunk
     /// (this is usually a class, method, or function definition.)
@@ -122,9 +118,24 @@ pub struct UpdateFileChunk {
     pub old_lines: Vec<String>,
     pub new_lines: Vec<String>,
 
+    /// Pairs of indices into `old_lines` and `new_lines` that identify lines
+    /// parsed as context rather than inferred to be equal by their contents.
+    pub context_line_indices: Vec<(usize, usize)>,
+
     /// If set to true, `old_lines` must occur at the end of the source file.
     /// (Tolerance around trailing newlines should be encouraged.)
     pub is_end_of_file: bool,
+}
+
+impl UpdateFileChunk {
+    /// Adds a context line to both sides while recording its corresponding
+    /// indices so it remains distinguishable from identical changed lines.
+    pub(crate) fn push_context_line(&mut self, line: String) {
+        self.context_line_indices
+            .push((self.old_lines.len(), self.new_lines.len()));
+        self.old_lines.push(line.clone());
+        self.new_lines.push(line);
+    }
 }
 
 pub fn parse_patch(patch: &str) -> Result<ApplyPatchArgs, ParseError> {
@@ -190,7 +201,6 @@ fn parse_patch_text(patch: &str, mode: ParseMode) -> Result<ApplyPatchArgs, Pars
     Ok(ApplyPatchArgs {
         hunks,
         patch,
-        workdir: None,
         environment_id,
     })
 }
@@ -345,6 +355,7 @@ fn test_parse_patch() {
                     change_context: Some("def f():".to_string()),
                     old_lines: vec!["    pass".to_string()],
                     new_lines: vec!["    return 123".to_string()],
+                    context_line_indices: vec![],
                     is_end_of_file: false
                 }]
             }
@@ -372,6 +383,7 @@ fn test_parse_patch() {
                     change_context: None,
                     old_lines: vec![],
                     new_lines: vec!["line".to_string()],
+                    context_line_indices: vec![],
                     is_end_of_file: false
                 }],
             },
@@ -402,6 +414,7 @@ fn test_parse_patch() {
                 change_context: None,
                 old_lines: vec!["import foo".to_string()],
                 new_lines: vec!["import foo".to_string(), "bar".to_string()],
+                context_line_indices: vec![(0, 0)],
                 is_end_of_file: false,
             }],
         }]
@@ -422,11 +435,11 @@ fn test_parse_patch_preserves_end_of_file_marker() {
                     change_context: None,
                     old_lines: Vec::new(),
                     new_lines: vec!["quux".to_string()],
+                    context_line_indices: vec![],
                     is_end_of_file: true,
                 }],
             }],
             patch: patch.to_string(),
-            workdir: None,
             environment_id: None,
         })
     );
@@ -470,6 +483,7 @@ fn test_parse_patch_accepts_relative_and_absolute_hunk_paths() {
                     change_context: None,
                     old_lines: vec!["old".to_string()],
                     new_lines: vec!["new".to_string()],
+                    context_line_indices: vec![],
                     is_end_of_file: false
                 }]
             },
@@ -548,6 +562,7 @@ fn test_parse_patch_lenient() {
             change_context: None,
             old_lines: vec!["import foo".to_string()],
             new_lines: vec!["import foo".to_string(), "bar".to_string()],
+            context_line_indices: vec![(0, 0)],
             is_end_of_file: false,
         }],
     }];
@@ -564,7 +579,6 @@ fn test_parse_patch_lenient() {
         Ok(ApplyPatchArgs {
             hunks: expected_patch.clone(),
             patch: patch_text.to_string(),
-            workdir: None,
             environment_id: None,
         })
     );
@@ -579,7 +593,6 @@ fn test_parse_patch_lenient() {
         Ok(ApplyPatchArgs {
             hunks: expected_patch.clone(),
             patch: patch_text.to_string(),
-            workdir: None,
             environment_id: None,
         })
     );
@@ -594,7 +607,6 @@ fn test_parse_patch_lenient() {
         Ok(ApplyPatchArgs {
             hunks: expected_patch,
             patch: patch_text.to_string(),
-            workdir: None,
             environment_id: None,
         })
     );
@@ -640,7 +652,6 @@ fn test_parse_patch_environment_id_preamble() {
                 contents: "hello\n".to_string(),
             }],
             patch: "*** Begin Patch\n*** Environment ID: remote\n*** Add File: hello.txt\n+hello\n*** End Patch".to_string(),
-            workdir: None,
             environment_id: Some("remote".to_string()),
         })
     );

@@ -2,6 +2,7 @@
 
 use crate::agent::AgentStatus;
 use crate::agent::agent_resolver::resolve_agent_target;
+use crate::agent::types::AgentMessage;
 use crate::function_tool::FunctionCallError;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolOutput;
@@ -11,28 +12,26 @@ use crate::tools::handlers::multi_agents_common::*;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
-use codex_protocol::AgentPath;
 use codex_protocol::items::CollabAgentTool;
 use codex_protocol::items::CollabAgentToolCallItem;
 use codex_protocol::items::CollabAgentToolCallStatus;
 use codex_protocol::items::SubAgentActivityItem;
 use codex_protocol::items::TurnItem;
-use codex_protocol::models::ResponseInputItem;
 use codex_protocol::openai_models::ReasoningEffort;
-use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::SubAgentActivityKind;
 use codex_tools::ToolName;
 use serde::Deserialize;
 use serde::Serialize;
-use serde_json::Value as JsonValue;
 
 pub(crate) use followup_task::Handler as FollowupTaskHandler;
-pub(crate) use interrupt_agent::Handler as InterruptAgentHandler;
+pub(crate) use interrupt_agent::Handler::Interrupt as InterruptAgentHandler;
+pub(crate) use interrupt_agent::Handler::Stop as StopAgentHandler;
 pub(crate) use list_agents::Handler as ListAgentsHandler;
 pub(crate) use send_message::Handler as SendMessageHandler;
 pub(crate) use spawn::Handler as SpawnAgentHandler;
 pub(crate) use wait::Handler as WaitAgentHandler;
 
+mod analytics;
 mod followup_task;
 mod interrupt_agent;
 mod list_agents;
@@ -46,21 +45,22 @@ pub(crate) async fn emit_sub_agent_activity(
     turn: &crate::session::turn_context::TurnContext,
     item: SubAgentActivityItem,
 ) {
-    session
-        .emit_turn_item_completed(turn, TurnItem::SubAgentActivity(item))
-        .await;
+    let item = TurnItem::SubAgentActivity(item);
+    session.emit_turn_item_started(turn, &item).await;
+    session.emit_turn_item_completed(turn, item).await;
 }
 
-pub(super) fn communication_from_tool_message(
-    author: AgentPath,
-    recipient: AgentPath,
+fn agent_message_from_tool(
     message: String,
-) -> InterAgentCommunication {
-    InterAgentCommunication::new_encrypted(
-        author,
-        recipient,
-        Vec::new(),
-        message,
-        /*trigger_turn*/ true,
-    )
+    source: &crate::tools::context::ToolCallSource,
+) -> AgentMessage {
+    if matches!(
+        source,
+        crate::tools::context::ToolCallSource::DirectPlaintextMessage
+            | crate::tools::context::ToolCallSource::CodeMode { .. }
+    ) {
+        AgentMessage::Plaintext(message)
+    } else {
+        AgentMessage::Encrypted(message)
+    }
 }

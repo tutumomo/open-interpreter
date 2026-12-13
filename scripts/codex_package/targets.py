@@ -1,13 +1,18 @@
 """Supported package targets and default binary discovery."""
 
+import os
 import platform
 import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-
-SCRIPT_DIR = Path(__file__).resolve().parents[1]
-REPO_ROOT = SCRIPT_DIR.parent
+_repo_root = os.environ.get("CODEX_REPO_ROOT")
+if _repo_root is None:
+    raise RuntimeError(
+        "CODEX_REPO_ROOT must point to the repository root; "
+        "run `just assemble-codex-package` to set it automatically"
+    )
+REPO_ROOT = Path(_repo_root)
 
 
 @dataclass(frozen=True)
@@ -31,33 +36,33 @@ class PackageVariant:
     name: str
     cargo_bin: str
     executable_stem: str
-    alias_stems: tuple[str, ...] = ()
-    managed_codex_required: bool = False
-    v8_runtime_required: bool = False
+    alias_stem: str | None = None
 
     def entrypoint_name(self, spec: TargetSpec) -> str:
         return f"{self.executable_stem}{spec.exe_suffix}"
 
-    def alias_names(self, spec: TargetSpec) -> tuple[str, ...]:
-        return tuple(f"{alias}{spec.exe_suffix}" for alias in self.alias_stems)
-
-    def managed_codex_name(self, spec: TargetSpec) -> str:
-        return f"codex{spec.exe_suffix}"
+    def alias_name(self, spec: TargetSpec) -> str | None:
+        return None if self.alias_stem is None else f"{self.alias_stem}{spec.exe_suffix}"
 
 
 @dataclass(frozen=True)
 class PackageInputs:
     entrypoint_bin: Path
-    managed_codex_bin: Path | None
     code_mode_host_bin: Path
+    exec_server_bin: Path
     rg_bin: Path
-    zsh_bin: Path | None
     bwrap_bin: Path | None
     codex_command_runner_bin: Path | None
     codex_windows_sandbox_setup_bin: Path | None
 
 
 PACKAGE_VARIANTS: dict[str, PackageVariant] = {
+    "open-interpreter": PackageVariant(
+        name="open-interpreter",
+        cargo_bin="codex",
+        executable_stem="interpreter",
+        alias_stem="i",
+    ),
     "codex": PackageVariant(
         name="codex",
         cargo_bin="codex",
@@ -67,12 +72,6 @@ PACKAGE_VARIANTS: dict[str, PackageVariant] = {
         name="codex-app-server",
         cargo_bin="codex-app-server",
         executable_stem="codex-app-server",
-    ),
-    "open-interpreter": PackageVariant(
-        name="open-interpreter",
-        cargo_bin="codex",
-        executable_stem="interpreter",
-        alias_stems=("i",),
     ),
 }
 

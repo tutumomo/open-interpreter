@@ -8,7 +8,6 @@ from pathlib import Path
 from .targets import PackageInputs
 from .targets import PackageVariant
 from .targets import TargetSpec
-from .zsh import ZSH_RESOURCE_PATH
 
 
 LAYOUT_VERSION = 1
@@ -51,35 +50,19 @@ def build_package_dir(
         bin_dir / entrypoint_name,
         is_windows=spec.is_windows,
     )
-    for alias_name in variant.alias_names(spec):
-        copy_executable(
-            inputs.entrypoint_bin,
-            bin_dir / alias_name,
-            is_windows=spec.is_windows,
-        )
-    if variant.managed_codex_required:
-        if inputs.managed_codex_bin is None:
-            raise RuntimeError(
-                f"{variant.name} packages require a managed Codex binary."
-            )
-        copy_executable(
-            inputs.managed_codex_bin,
-            bin_dir / variant.managed_codex_name(spec),
-            is_windows=spec.is_windows,
-        )
+    if (alias_name := variant.alias_name(spec)) is not None:
+        shutil.copy(bin_dir / entrypoint_name, bin_dir / alias_name)
     copy_executable(
         inputs.code_mode_host_bin,
         bin_dir / f"codex-code-mode-host{spec.exe_suffix}",
         is_windows=spec.is_windows,
     )
+    copy_executable(
+        inputs.exec_server_bin,
+        bin_dir / f"codex-exec-server{spec.exe_suffix}",
+        is_windows=spec.is_windows,
+    )
     copy_executable(inputs.rg_bin, path_dir / spec.rg_name, is_windows=spec.is_windows)
-
-    if inputs.zsh_bin is not None:
-        copy_executable(
-            inputs.zsh_bin,
-            resources_dir / ZSH_RESOURCE_PATH,
-            is_windows=False,
-        )
 
     if inputs.bwrap_bin is not None:
         copy_executable(inputs.bwrap_bin, resources_dir / "bwrap", is_windows=False)
@@ -104,11 +87,10 @@ def build_package_dir(
         "target": spec.target,
         "variant": variant.name,
         "entrypoint": f"bin/{entrypoint_name}",
+        "execServer": f"bin/codex-exec-server{spec.exe_suffix}",
         "resourcesDir": "codex-resources",
         "pathDir": "codex-path",
     }
-    if variant.managed_codex_required:
-        metadata["managedCodex"] = f"bin/{variant.managed_codex_name(spec)}"
     write_json(package_dir / "codex-package.json", metadata)
 
 
@@ -116,8 +98,6 @@ def validate_package_dir(
     package_dir: Path,
     variant: PackageVariant,
     spec: TargetSpec,
-    *,
-    include_zsh: bool,
 ) -> None:
     required_dirs = [
         Path("bin"),
@@ -141,6 +121,7 @@ def validate_package_dir(
         "target": spec.target,
         "variant": variant.name,
         "entrypoint": f"bin/{variant.entrypoint_name(spec)}",
+        "execServer": f"bin/codex-exec-server{spec.exe_suffix}",
         "resourcesDir": "codex-resources",
         "pathDir": "codex-path",
     }
@@ -154,23 +135,12 @@ def validate_package_dir(
     required_files = [
         Path("bin") / variant.entrypoint_name(spec),
         Path("bin") / f"codex-code-mode-host{spec.exe_suffix}",
+        Path("bin") / f"codex-exec-server{spec.exe_suffix}",
         Path("codex-path") / spec.rg_name,
     ]
+    if (alias_name := variant.alias_name(spec)) is not None:
+        required_files.append(Path("bin") / alias_name)
     executable_files = list(required_files)
-    for alias_name in variant.alias_names(spec):
-        alias_path = Path("bin") / alias_name
-        required_files.append(alias_path)
-        executable_files.append(alias_path)
-
-    if variant.managed_codex_required:
-        managed_codex_path = Path("bin") / variant.managed_codex_name(spec)
-        required_files.append(managed_codex_path)
-        executable_files.append(managed_codex_path)
-
-    if include_zsh:
-        zsh_path = Path("codex-resources") / ZSH_RESOURCE_PATH
-        required_files.append(zsh_path)
-        executable_files.append(zsh_path)
 
     if spec.is_linux:
         required_files.append(Path("codex-resources") / "bwrap")

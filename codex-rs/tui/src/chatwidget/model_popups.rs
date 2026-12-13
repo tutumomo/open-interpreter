@@ -3,14 +3,15 @@
 //! These surfaces are tightly related because changing one often redirects
 //! into another, especially while Plan mode is active.
 
+use super::session_model_selection::PickerScope;
 use super::*;
-use codex_login::KIMI_CODE_PROVIDER_ID;
-use codex_model_provider_info::WireApi;
-use codex_model_provider_info::bundled_provider_catalog_entry;
-use codex_model_provider_info::default_harness_for_provider_model;
-use codex_product_info::Product;
+use crate::model_catalog::LUNA_RESERVE_MODEL;
 
 const ULTRA_REASONING_CONCURRENCY_WARNING_THRESHOLD: usize = 8;
+pub(super) const MODEL_OPTIONS_VIEW_ID: &str = "model-options";
+pub(super) const MODEL_LOADING_VIEW_ID: &str = "model-loading";
+pub(super) const MODEL_SELECTION_VIEW_ID: &str = "model-selection";
+pub(super) const ALL_MODELS_SELECTION_VIEW_ID: &str = "all-models-selection";
 
 impl ChatWidget {
     /// Open a popup to choose a quick auto model. Selecting "All models"
@@ -24,104 +25,68 @@ impl ChatWidget {
             return;
         }
 
-        self.open_model_provider_popup();
-    }
-
-    pub(crate) fn open_current_harness_popup(&mut self) {
-        if !self.is_session_configured() {
-            self.add_info_message(
-                "Harness selection is disabled until startup completes.".to_string(),
-                /*hint*/ None,
-            );
+        if let Some(message) = self.model_picker_unavailable() {
+            self.add_info_message(message, /*hint*/ None);
             return;
         }
 
-        self.open_harness_popup(
-            self.current_model().to_string(),
-            self.effective_reasoning_effort(),
-        );
+        let presets: Vec<ModelPreset> = match self.model_catalog.try_list_models() {
+            Ok(models) => models,
+            Err(_) => {
+                self.add_info_message(
+                    "Models are being updated; please try /model again in a moment.".to_string(),
+                    /*hint*/ None,
+                );
+                return;
+            }
+        };
+        let request_id = uuid::Uuid::new_v4();
+        self.model_popup_request_id = Some(request_id);
+        if presets.is_empty() {
+            self.bottom_pane.show_selection_view(SelectionViewParams {
+                view_id: Some(MODEL_LOADING_VIEW_ID),
+                title: Some("Loading models…".into()),
+                ..SelectionViewParams::picker()
+            });
+        } else {
+            self.open_model_popup_with_presets(presets);
+        }
+        // Show cached choices immediately and update any still-present picker when the reply arrives.
+        self.app_event_tx.send(AppEvent::FetchModels { request_id });
     }
 
-    fn open_model_provider_popup(&mut self) {
-        let mut providers: Vec<_> = self
-            .config
-            .model_providers
-            .iter()
-            .map(|(provider_id, provider)| (provider_id.clone(), provider.clone()))
-            .collect();
-        providers.sort_by(|left, right| {
-            let left_current = left.0 == self.config.model_provider_id;
-            let right_current = right.0 == self.config.model_provider_id;
-            right_current
-                .cmp(&left_current)
-                .then_with(|| {
-                    provider_sort_priority(left.0.as_str())
-                        .cmp(&provider_sort_priority(right.0.as_str()))
-                })
-                .then_with(|| {
-                    left.1
-                        .name
-                        .to_ascii_lowercase()
-                        .cmp(&right.1.name.to_ascii_lowercase())
-                })
-        });
-
-        let items: Vec<SelectionItem> = providers
-            .into_iter()
-            .map(|(provider_id, provider)| {
-                let provider_name = provider.name.clone();
-                let description = provider_description(provider_id.as_str(), &provider);
-                let search_value = Some(format!("{provider_id} {provider_name} {description}"));
-                SelectionItem {
-                    name: provider_name.clone(),
-                    description: Some(description),
-                    is_current: provider_id == self.config.model_provider_id,
-                    actions: vec![Box::new(move |tx| {
-                        if provider_id == KIMI_CODE_PROVIDER_ID {
-                            tx.send(AppEvent::StartKimiCodeLogin {
-                                provider_id: provider_id.clone(),
-                                provider_name: provider_name.clone(),
-                            });
-                        } else {
-                            tx.send(AppEvent::LoadProviderModels {
-                                provider_id: provider_id.clone(),
-                                provider_name: provider_name.clone(),
-                            });
-                        }
-                    })],
-                    // Keep the provider picker open while its model catalog is
-                    // loaded asynchronously. This also keeps queued follow-up
-                    // input suppressed until the nested model/harness flow is
-                    // actually complete.
-                    dismiss_on_select: false,
-                    dismiss_parent_on_child_accept: true,
-                    search_value,
-                    ..Default::default()
-                }
-            })
-            .collect();
-
-        self.bottom_pane.show_selection_view(SelectionViewParams {
-            title: Some("Select Provider".to_string()),
-            subtitle: Some("Choose a provider for the next chat.".to_string()),
-            footer_hint: Some("Type to filter • Enter to continue • Esc to dismiss".into()),
-            items,
-            is_searchable: true,
-            search_placeholder: Some("Filter providers".to_string()),
-            ..Default::default()
-        });
-    }
-
-    fn model_menu_header(&self, title: &str, subtitle: &str) -> Box<dyn Renderable> {
+    pub(super) fn model_menu_header(&self, title: &str, subtitle: &str) -> Box<dyn Renderable> {
         let title = title.to_string();
         let subtitle = subtitle.to_string();
-        let mut header = ColumnRenderable::new();
-        header.push(Line::from(title.bold()));
-        header.push(Line::from(subtitle.dim()));
+        let mut header = vec![Line::from(title.bold())];
+        if !subtitle.is_empty() {
+            header.push(Line::from(subtitle.dim()));
+        }
+        if let Some(selection) = &self.cloud_picker_selection {
+            let effort = selection
+                .effort
+                .as_ref()
+                .map_or_else(|| "server effort".to_string(), Self::reasoning_effort_label);
+            header.push(
+                format!("Accepted for future turns: {} · {effort}", selection.model)
+                    .dim()
+                    .into(),
+            );
+        }
         if let Some(warning) = self.model_menu_warning_line() {
             header.push(warning);
         }
-        Box::new(header)
+        self.model_picker_header(header)
+    }
+
+    fn model_picker_header(&self, mut header: Vec<Line<'static>>) -> Box<dyn Renderable> {
+        if self.provider_requires_session_selection() {
+            if self.model_catalog.provider().is_none() {
+                header.push("Showing the server’s default models.".dim().into());
+            }
+            header.push("Changes apply only to this session.".dim().into());
+        }
+        Box::new(Paragraph::new(header).wrap(Wrap { trim: false }))
     }
 
     fn model_menu_warning_line(&self) -> Option<Line<'static>> {
@@ -132,12 +97,16 @@ impl ChatWidget {
         Some(Line::from(warning.red()))
     }
 
-    fn custom_openai_base_url(&self) -> Option<String> {
+    fn custom_openai_base_url(&self) -> Option<&str> {
         if !self.config.model_provider.is_openai() {
             return None;
         }
 
         let base_url = self.config.model_provider.base_url.as_ref()?;
+        Self::custom_inference_endpoint(base_url)
+    }
+
+    pub(crate) fn custom_inference_endpoint(base_url: &str) -> Option<&str> {
         let trimmed = base_url.trim();
         if trimmed.is_empty() {
             return None;
@@ -148,33 +117,40 @@ impl ChatWidget {
             return None;
         }
 
-        Some(trimmed.to_string())
+        Some(trimmed)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn open_model_popup_with_presets(&mut self, presets: Vec<ModelPreset>) {
+        if self.restrict_model_picker_to_luna_reserve() {
+            self.open_luna_reserve_model_popup(presets, MODEL_SELECTION_VIEW_ID);
+            return;
+        }
         let presets: Vec<ModelPreset> = presets
             .into_iter()
             .filter(|preset| preset.show_in_picker)
             .collect();
 
-        let current_model = self.current_model();
+        let (current_model, _) = self.selected_model_and_effort();
         let current_label = presets
             .iter()
             .find(|preset| preset.model.as_str() == current_model)
-            .map(|preset| preset.model.to_string())
-            .unwrap_or_else(|| self.model_display_name().to_string());
+            .map(|preset| preset.display_name.clone())
+            .unwrap_or_else(|| self.model_display_name_for(&current_model).to_string());
 
         let (mut auto_presets, other_presets): (Vec<ModelPreset>, Vec<ModelPreset>) = presets
             .into_iter()
             .partition(|preset| Self::is_auto_model(&preset.model));
 
         if auto_presets.is_empty() {
-            self.open_all_models_popup(other_presets);
+            self.open_all_models_popup_with_view_id(other_presets, MODEL_SELECTION_VIEW_ID);
             return;
         }
 
         auto_presets.sort_by_key(|preset| Self::auto_model_order(&preset.model));
+        let mut model_ids: Vec<String> = auto_presets
+            .iter()
+            .map(|preset| preset.model.clone())
+            .collect();
         let mut items: Vec<SelectionItem> = auto_presets
             .into_iter()
             .map(|preset| {
@@ -189,28 +165,30 @@ impl ChatWidget {
                             .any(|option| Self::is_advanced_reasoning_effort(&option.effort));
                 let actions: Vec<SelectionAction> = if requires_advanced_selection {
                     let preset_for_action = preset.clone();
+                    let scoped = self.scope_model_picker_event();
                     vec![Box::new(move |tx| {
-                        tx.send(AppEvent::OpenReasoningPopup {
+                        tx.send(scoped(AppEvent::OpenReasoningPopup {
                             model: preset_for_action.clone(),
-                        });
+                        }));
                     })]
                 } else {
-                    let should_prompt_plan_mode_scope = self
-                        .should_prompt_plan_mode_reasoning_scope(
-                            model.as_str(),
-                            Some(preset.default_reasoning_effort.clone()),
-                        );
                     self.model_selection_actions(
                         model.clone(),
                         Some(preset.default_reasoning_effort.clone()),
-                        should_prompt_plan_mode_scope,
                     )
                 };
                 SelectionItem {
-                    name: model.clone(),
+                    name: preset.display_name.clone(),
                     description,
                     is_current: model.as_str() == current_model,
-                    is_default: preset.is_default,
+                    secondary_action: if requires_advanced_selection {
+                        None
+                    } else {
+                        self.session_model_shortcut(
+                            model.clone(),
+                            Some(preset.default_reasoning_effort),
+                        )
+                    },
                     actions,
                     dismiss_on_select: !requires_advanced_selection,
                     dismiss_parent_on_child_accept: requires_advanced_selection,
@@ -220,11 +198,10 @@ impl ChatWidget {
             .collect();
 
         if !other_presets.is_empty() {
-            let all_models = other_presets;
+            model_ids.push("All models".to_string());
+            let scoped = self.scope_model_picker_event();
             let actions: Vec<SelectionAction> = vec![Box::new(move |tx| {
-                tx.send(AppEvent::OpenAllModelsPopup {
-                    models: all_models.clone(),
-                });
+                tx.send(scoped(AppEvent::OpenAllModelsPopup));
             })];
 
             let is_current = !items.iter().any(|item| item.is_current);
@@ -246,20 +223,21 @@ impl ChatWidget {
             "Select Model",
             "Pick a quick auto mode or browse all models.",
         );
-        self.bottom_pane.show_selection_view(SelectionViewParams {
-            footer_hint: Some(standard_popup_hint_line()),
-            items,
-            header,
-            ..Default::default()
-        });
+        self.show_model_selection_view(
+            model_ids,
+            SelectionViewParams {
+                view_id: Some(MODEL_SELECTION_VIEW_ID),
+                items,
+                header,
+                ..SelectionViewParams::picker()
+            },
+        );
     }
 
-    #[allow(dead_code)]
-    fn is_auto_model(model: &str) -> bool {
+    pub(super) fn is_auto_model(model: &str) -> bool {
         model.starts_with("codex-auto-")
     }
 
-    #[allow(dead_code)]
     fn auto_model_order(model: &str) -> usize {
         match model {
             "codex-auto-fast" => 0,
@@ -269,8 +247,31 @@ impl ChatWidget {
         }
     }
 
-    pub(crate) fn open_all_models_popup(&mut self, presets: Vec<ModelPreset>) {
+    pub(crate) fn open_all_models_popup(&mut self) {
+        if self.restrict_model_picker_to_luna_reserve() {
+            self.open_luna_reserve_model_popup(
+                self.model_catalog.try_list_models().unwrap_or_default(),
+                ALL_MODELS_SELECTION_VIEW_ID,
+            );
+            return;
+        }
+        let presets = self
+            .model_catalog
+            .try_list_models()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|preset| preset.show_in_picker && !Self::is_auto_model(&preset.model))
+            .collect();
+        self.open_all_models_popup_with_view_id(presets, ALL_MODELS_SELECTION_VIEW_ID);
+    }
+
+    fn open_all_models_popup_with_view_id(
+        &mut self,
+        presets: Vec<ModelPreset>,
+        view_id: &'static str,
+    ) {
         if presets.is_empty() {
+            self.bottom_pane.dismiss_view_by_id(view_id);
             self.add_info_message(
                 "No additional models are available right now.".to_string(),
                 /*hint*/ None,
@@ -279,23 +280,34 @@ impl ChatWidget {
         }
 
         let mut items: Vec<SelectionItem> = Vec::new();
+        let model_ids = presets.iter().map(|preset| preset.model.clone()).collect();
+        let (current_model, _) = self.selected_model_and_effort();
         for preset in presets.into_iter() {
             let description =
                 (!preset.description.is_empty()).then_some(preset.description.to_string());
-            let is_current = preset.model.as_str() == self.current_model();
-            let single_supported_effort = preset.supported_reasoning_efforts.len() == 1;
+            let is_current = preset.model == current_model;
+            let direct_effort = match preset.supported_reasoning_efforts.as_slice() {
+                [] => Some(preset.default_reasoning_effort.clone()),
+                [option] => Some(option.effort.clone()),
+                _ => None,
+            }
+            .filter(|effort| !Self::is_advanced_reasoning_effort(effort));
+            let single_supported_effort = direct_effort.is_some();
             let preset_for_action = preset.clone();
+            let scoped = self.scope_model_picker_event();
             let actions: Vec<SelectionAction> = vec![Box::new(move |tx| {
                 let preset_for_event = preset_for_action.clone();
-                tx.send(AppEvent::OpenReasoningPopup {
+                tx.send(scoped(AppEvent::OpenReasoningPopup {
                     model: preset_for_event,
-                });
+                }));
             })];
             items.push(SelectionItem {
-                name: preset.model.clone(),
+                name: preset.display_name.clone(),
                 description,
                 is_current,
-                is_default: preset.is_default,
+                secondary_action: direct_effort.and_then(|effort| {
+                    self.session_model_shortcut(preset.model.clone(), Some(effort))
+                }),
                 actions,
                 dismiss_on_select: single_supported_effort,
                 dismiss_parent_on_child_accept: !single_supported_effort,
@@ -303,65 +315,77 @@ impl ChatWidget {
             });
         }
 
-        let header = self.model_menu_header(
-            "Select Model and Effort",
-            "Access legacy models by running codex -m <model_name> or in your config.toml",
+        let header = self.model_menu_header("Select Model and Effort", "");
+        self.show_model_selection_view(
+            model_ids,
+            SelectionViewParams {
+                view_id: Some(view_id),
+                items,
+                header,
+                ..SelectionViewParams::picker()
+            },
         );
-        self.bottom_pane.show_selection_view(SelectionViewParams {
-            footer_hint: Some(self.bottom_pane.standard_popup_hint_line()),
-            items,
-            header,
-            ..Default::default()
-        });
     }
 
-    #[allow(dead_code)]
     fn model_selection_actions(
         &self,
         model_for_action: String,
         effort_for_action: Option<ReasoningEffortConfig>,
-        should_prompt_plan_mode_scope: bool,
     ) -> Vec<SelectionAction> {
+        let scope = self.picker_scope(&model_for_action, effort_for_action.as_ref());
+        if matches!(scope, PickerScope::Session) && model_for_action != LUNA_RESERVE_MODEL {
+            return vec![self.select_session_model_action(model_for_action, effort_for_action)];
+        }
         let warning = effort_for_action
             .as_ref()
             .and_then(|effort| self.ultra_reasoning_concurrency_warning(effort));
+        let thread_id = self.thread_id();
+        let sparkle_thread = self.sparkle_thread_for_picker_action(&model_for_action);
+        let scoped = self.scope_model_picker_event();
         vec![Box::new(move |tx| {
-            if effort_for_action == Some(ReasoningEffortConfig::Ultra) {
-                tx.send(AppEvent::ApplyAdvancedReasoning {
-                    model: model_for_action.clone(),
-                    effort: ReasoningEffortConfig::Ultra,
-                });
-            } else if should_prompt_plan_mode_scope {
-                tx.send(AppEvent::OpenPlanReasoningScopePrompt {
+            if model_for_action == LUNA_RESERVE_MODEL {
+                // Reserve is temporary: update the active task without persisting a model default.
+                if let Some(thread_id) = thread_id {
+                    tx.send(scoped(AppEvent::UpdateLunaReserveReasoning {
+                        thread_id,
+                        effort: effort_for_action.clone(),
+                    }));
+                }
+            } else if effort_for_action == Some(ReasoningEffortConfig::Ultra) {
+                tx.send(scoped(
+                    AstraModelPickerAction::ApplyAdvancedReasoning {
+                        effort: ReasoningEffortConfig::Ultra,
+                    }
+                    .into_picker_event(sparkle_thread, model_for_action.clone()),
+                ));
+            } else if matches!(scope, PickerScope::PlanPrompt) {
+                tx.send(scoped(AppEvent::OpenPlanReasoningScopePrompt {
                     model: model_for_action.clone(),
                     effort: effort_for_action.clone(),
-                });
+                }));
             } else {
-                tx.send(AppEvent::UpdateModel(model_for_action.clone()));
-                tx.send(AppEvent::UpdateReasoningEffort(effort_for_action.clone()));
-                tx.send(AppEvent::PersistModelSelection {
-                    model: model_for_action.clone(),
-                    effort: effort_for_action.clone(),
-                });
+                tx.send(scoped(
+                    AstraModelPickerAction::ApplyModelSelection {
+                        effort: effort_for_action.clone(),
+                    }
+                    .into_picker_event(sparkle_thread, model_for_action.clone()),
+                ));
             }
             if let Some(warning) = warning.clone() {
-                tx.send(AppEvent::InsertHistoryCell(Box::new(
+                tx.send(scoped(AppEvent::InsertHistoryCell(Box::new(
                     history_cell::new_warning_event(warning),
-                )));
+                ))));
             }
-            tx.send(AppEvent::OpenHarnessPopup {
-                model: model_for_action.clone(),
-                effort: effort_for_action.clone(),
-            });
         })]
     }
 
-    fn should_prompt_plan_mode_reasoning_scope(
+    pub(super) fn should_prompt_plan_mode_reasoning_scope(
         &self,
         selected_model: &str,
         selected_effort: Option<ReasoningEffortConfig>,
     ) -> bool {
         if !self.collaboration_modes_enabled()
+            || selected_model == LUNA_RESERVE_MODEL
             || self.active_mode_kind() != ModeKind::Plan
             || selected_model != self.current_model()
         {
@@ -391,7 +415,7 @@ impl ChatWidget {
             }
             None => "the selected reasoning".to_string(),
         };
-        let plan_only_description = format!("Always use {reasoning_phrase} in Plan mode.");
+        let plan_only_description = format!("Always use {reasoning_phrase} in Plan mode");
         let plan_reasoning_source = if let Some(plan_override) =
             self.config.plan_mode_reasoning_effort.as_ref()
         {
@@ -416,48 +440,65 @@ impl ChatWidget {
             "built-in Plan default".to_string()
         };
         let all_modes_description = format!(
-            "Set the global default reasoning level and the Plan mode override. This replaces the current {plan_reasoning_source}."
+            "Set the global default reasoning level and Plan mode override, replacing the current {plan_reasoning_source}"
         );
         let subtitle = format!("Choose where to apply {reasoning_phrase}.");
         let warning = effort
             .as_ref()
             .and_then(|effort| self.ultra_reasoning_concurrency_warning(effort));
+        let sparkle_thread = self.sparkle_thread_for_picker_action(&model);
 
+        let scoped = self.scope_model_picker_event();
         let plan_only_actions: Vec<SelectionAction> = vec![Box::new({
             let model = model.clone();
             let effort = effort.clone();
             let warning = warning.clone();
             move |tx| {
-                tx.send(AppEvent::UpdateModel(model.clone()));
-                tx.send(AppEvent::UpdatePlanModeReasoningEffort(effort.clone()));
-                tx.send(AppEvent::PersistPlanModeReasoningEffort(effort.clone()));
+                tx.send(scoped(
+                    AstraModelPickerAction::UpdateModel
+                        .into_picker_event(sparkle_thread, model.clone()),
+                ));
+                tx.send(scoped(AppEvent::UpdatePlanModeReasoningEffort(
+                    effort.clone(),
+                )));
+                tx.send(scoped(AppEvent::PersistPlanModeReasoningEffort(
+                    effort.clone(),
+                )));
                 if let Some(warning) = warning.clone() {
-                    tx.send(AppEvent::InsertHistoryCell(Box::new(
+                    tx.send(scoped(AppEvent::InsertHistoryCell(Box::new(
                         history_cell::new_warning_event(warning),
-                    )));
+                    ))));
                 }
             }
         })];
+        let scoped = self.scope_model_picker_event();
         let all_modes_actions: Vec<SelectionAction> = vec![Box::new(move |tx| {
-            tx.send(AppEvent::UpdateModel(model.clone()));
-            tx.send(AppEvent::UpdateReasoningEffort(effort.clone()));
-            tx.send(AppEvent::UpdatePlanModeReasoningEffort(effort.clone()));
-            tx.send(AppEvent::PersistPlanModeReasoningEffort(effort.clone()));
-            tx.send(AppEvent::PersistModelSelection {
+            tx.send(scoped(
+                AstraModelPickerAction::UpdateModel
+                    .into_picker_event(sparkle_thread, model.clone()),
+            ));
+            tx.send(scoped(AppEvent::UpdateReasoningEffort(effort.clone())));
+            tx.send(scoped(AppEvent::UpdatePlanModeReasoningEffort(
+                effort.clone(),
+            )));
+            tx.send(scoped(AppEvent::PersistPlanModeReasoningEffort(
+                effort.clone(),
+            )));
+            tx.send(scoped(AppEvent::PersistModelSelection {
                 model: model.clone(),
                 effort: effort.clone(),
-            });
+            }));
             if let Some(warning) = warning.clone() {
-                tx.send(AppEvent::InsertHistoryCell(Box::new(
+                tx.send(scoped(AppEvent::InsertHistoryCell(Box::new(
                     history_cell::new_warning_event(warning),
-                )));
+                ))));
             }
         })];
 
         self.bottom_pane.show_selection_view(SelectionViewParams {
+            view_id: Some(MODEL_OPTIONS_VIEW_ID),
             title: Some(PLAN_MODE_REASONING_SCOPE_TITLE.to_string()),
             subtitle: Some(subtitle),
-            footer_hint: Some(standard_popup_hint_line()),
             items: vec![
                 SelectionItem {
                     name: PLAN_MODE_REASONING_SCOPE_PLAN_ONLY.to_string(),
@@ -474,7 +515,7 @@ impl ChatWidget {
                     ..Default::default()
                 },
             ],
-            ..Default::default()
+            ..SelectionViewParams::picker()
         });
         self.notify(Notification::PlanModePrompt {
             title: PLAN_MODE_REASONING_SCOPE_TITLE.to_string(),
@@ -506,7 +547,7 @@ impl ChatWidget {
         };
         let warning_text = warn_effort.as_ref().map(|effort| {
             let effort_label = Self::reasoning_effort_label(effort);
-            format!("⚠ {effort_label} reasoning effort can quickly consume Plus plan rate limits.")
+            format!("⚠ {effort_label} reasoning effort can quickly consume Plus plan rate limits")
         });
         let warn_for_model = preset.model.starts_with("gpt-5.1-codex")
             || preset.model.starts_with("gpt-5.1-codex-max")
@@ -524,18 +565,8 @@ impl ChatWidget {
             .partition(|effort| !Self::is_advanced_reasoning_effort(effort));
 
         if choices.len() == 1 && advanced_choices.is_empty() {
-            let selected_effort = choices.first().cloned();
-            let selected_model = preset.model;
-            if self
-                .should_prompt_plan_mode_reasoning_scope(&selected_model, selected_effort.clone())
-            {
-                self.app_event_tx
-                    .send(AppEvent::OpenPlanReasoningScopePrompt {
-                        model: selected_model,
-                        effort: selected_effort,
-                    });
-            } else {
-                self.apply_model_and_effort(selected_model, selected_effort);
+            for action in self.model_selection_actions(preset.model, choices.first().cloned()) {
+                action(&self.app_event_tx);
             }
             return;
         }
@@ -545,15 +576,17 @@ impl ChatWidget {
             .then(|| default_effort.clone());
 
         let model_slug = preset.model.to_string();
-        let is_current_model = self.current_model() == preset.model.as_str();
+        let model_label = preset.display_name.clone();
+        let (current_model, current_effort) = self.selected_model_and_effort();
+        let is_current_model = current_model == preset.model;
         let highlight_choice = if is_current_model {
             if in_plan_mode {
                 self.config
                     .plan_mode_reasoning_effort
                     .clone()
-                    .or_else(|| self.effective_reasoning_effort())
+                    .or(current_effort)
             } else {
-                self.effective_reasoning_effort()
+                current_effort
             }
         } else {
             default_choice.clone().or_else(|| choices.first().cloned())
@@ -589,21 +622,14 @@ impl ChatWidget {
             };
 
             let choice_effort = Some(effort);
-            let should_prompt_plan_mode_scope = self.should_prompt_plan_mode_reasoning_scope(
-                model_slug.as_str(),
-                choice_effort.clone(),
-            );
-            let actions = self.model_selection_actions(
-                model_slug.clone(),
-                choice_effort,
-                should_prompt_plan_mode_scope,
-            );
+            let actions = self.model_selection_actions(model_slug.clone(), choice_effort.clone());
 
             items.push(SelectionItem {
                 name: effort_label,
                 description,
                 selected_description,
                 is_current: is_current_model && Some(choice) == highlight_choice.as_ref(),
+                secondary_action: self.session_model_shortcut(model_slug.clone(), choice_effort),
                 actions,
                 dismiss_on_select: true,
                 ..Default::default()
@@ -622,10 +648,11 @@ impl ChatWidget {
                 "consume"
             };
             let preset_for_action = preset;
+            let scoped = self.scope_model_picker_event();
             let actions: Vec<SelectionAction> = vec![Box::new(move |tx| {
-                tx.send(AppEvent::OpenAdvancedReasoningPopup {
+                tx.send(scoped(AppEvent::OpenAdvancedReasoningPopup {
                     model: preset_for_action.clone(),
-                });
+                }));
             })];
             items.push(SelectionItem {
                 name: "More reasoning…".to_string(),
@@ -640,17 +667,16 @@ impl ChatWidget {
             });
         }
 
-        let mut header = ColumnRenderable::new();
-        header.push(Line::from(
-            format!("Select Reasoning Level for {model_slug}").bold(),
-        ));
+        let header = self.model_picker_header(vec![Line::from(
+            format!("Select Reasoning Level for {model_label}").bold(),
+        )]);
 
         self.bottom_pane.show_selection_view(SelectionViewParams {
-            header: Box::new(header),
-            footer_hint: Some(standard_popup_hint_line()),
+            view_id: Some(MODEL_OPTIONS_VIEW_ID),
+            header,
             items,
             initial_selected_idx,
-            ..Default::default()
+            ..SelectionViewParams::picker()
         });
     }
 
@@ -673,10 +699,8 @@ impl ChatWidget {
         }
 
         let model_slug = preset.model.to_string();
-        let is_current_model = self.current_model() == preset.model.as_str();
-        let highlight_choice = is_current_model
-            .then(|| self.effective_reasoning_effort())
-            .flatten();
+        let (current_model, highlight_choice) = self.selected_model_and_effort();
+        let is_current_model = current_model == preset.model;
         let mut items = Vec::new();
         for effort in choices {
             let description = match &effort {
@@ -688,32 +712,29 @@ impl ChatWidget {
                 }
                 _ => unreachable!("advanced choices are limited to Max and Ultra"),
             };
-            let should_prompt_plan_mode_scope = self
-                .should_prompt_plan_mode_reasoning_scope(model_slug.as_str(), Some(effort.clone()));
-            let actions = self.model_selection_actions(
-                model_slug.clone(),
-                Some(effort.clone()),
-                should_prompt_plan_mode_scope,
-            );
+            let actions = self.model_selection_actions(model_slug.clone(), Some(effort.clone()));
 
             items.push(SelectionItem {
                 name: Self::reasoning_effort_label(&effort),
                 description: Some(description.to_string()),
                 is_current: is_current_model && Some(&effort) == highlight_choice.as_ref(),
+                secondary_action: self
+                    .session_model_shortcut(model_slug.clone(), Some(effort.clone())),
                 actions,
                 dismiss_on_select: true,
                 ..Default::default()
             });
         }
 
-        let mut header = ColumnRenderable::new();
-        header.push(Line::from("Advanced Reasoning".bold()));
-        header.push(Line::from("⚠ Consumes usage limits faster".cyan()));
+        let header = self.model_picker_header(vec![
+            Line::from("Advanced Reasoning".bold()),
+            Line::from("⚠ Consumes usage limits faster".cyan()),
+        ]);
         self.bottom_pane.show_selection_view(SelectionViewParams {
-            header: Box::new(header),
-            footer_hint: Some(standard_popup_hint_line()),
+            view_id: Some(MODEL_OPTIONS_VIEW_ID),
+            header,
             items,
-            ..Default::default()
+            ..SelectionViewParams::picker()
         });
     }
 
@@ -734,6 +755,7 @@ impl ChatWidget {
             ReasoningEffortConfig::XHigh => "Extra high".to_string(),
             ReasoningEffortConfig::Max => "Max".to_string(),
             ReasoningEffortConfig::Ultra => "Ultra".to_string(),
+            ReasoningEffortConfig::Persistent => "Persistent".to_string(),
             ReasoningEffortConfig::Custom(value) => value.clone(),
         }
     }
@@ -768,603 +790,5 @@ impl ChatWidget {
              increase usage quickly. Consider setting \
              features.multi_agent_v2.max_concurrent_threads_per_session below 8."
         ))
-    }
-
-    pub(super) fn apply_model_and_effort_without_persist(
-        &self,
-        model: String,
-        effort: Option<ReasoningEffortConfig>,
-    ) {
-        let warning = effort
-            .as_ref()
-            .and_then(|effort| self.ultra_reasoning_concurrency_warning(effort));
-        self.app_event_tx.send(AppEvent::UpdateModel(model));
-        self.app_event_tx
-            .send(AppEvent::UpdateReasoningEffort(effort));
-        if let Some(warning) = warning {
-            self.app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
-                history_cell::new_warning_event(warning),
-            )));
-        }
-    }
-
-    fn apply_model_and_effort(&self, model: String, effort: Option<ReasoningEffortConfig>) {
-        self.apply_model_and_effort_without_persist(model.clone(), effort.clone());
-        self.app_event_tx
-            .send(AppEvent::PersistModelSelection { model, effort });
-    }
-
-    pub(crate) fn open_model_popup_for_provider(
-        &mut self,
-        provider_id: String,
-        provider_name: String,
-        presets: Vec<ModelPreset>,
-    ) {
-        let mut presets: Vec<ModelPreset> = presets
-            .into_iter()
-            .filter(|preset| preset.show_in_picker)
-            .collect();
-        presets.sort_by(|left, right| left.model.cmp(&right.model));
-
-        let mut items: Vec<SelectionItem> = presets
-            .into_iter()
-            .map(|preset| {
-                let provider_id_for_action = provider_id.clone();
-                let provider_name_for_action = provider_name.clone();
-                let single_supported_effort = single_supported_reasoning_effort(&preset);
-                let actions: Vec<SelectionAction> =
-                    if let Some(effort) = single_supported_effort.clone() {
-                        let model = preset.model.clone();
-                        vec![Box::new(move |tx| {
-                            tx.send(AppEvent::OpenHarnessPopupForProvider {
-                                provider_id: provider_id_for_action.clone(),
-                                provider_name: provider_name_for_action.clone(),
-                                model: model.clone(),
-                                effort: effort.clone(),
-                            });
-                        })]
-                    } else {
-                        let preset_for_action = preset.clone();
-                        vec![Box::new(move |tx| {
-                            tx.send(AppEvent::OpenReasoningPopupForProvider {
-                                provider_id: provider_id_for_action.clone(),
-                                provider_name: provider_name_for_action.clone(),
-                                model: preset_for_action.clone(),
-                            });
-                        })]
-                    };
-                SelectionItem {
-                    name: preset.model.clone(),
-                    description: provider_model_description(
-                        self.config.model_providers.get(provider_id.as_str()),
-                        provider_id.as_str(),
-                        provider_name.as_str(),
-                        preset.model.as_str(),
-                        preset.description.as_str(),
-                    ),
-                    is_current: provider_id == self.config.model_provider_id
-                        && preset.model == self.current_model(),
-                    is_default: preset.is_default,
-                    actions,
-                    dismiss_on_select: single_supported_effort.is_some(),
-                    dismiss_parent_on_child_accept: single_supported_effort.is_none(),
-                    search_value: Some(format!(
-                        "{} {} {}",
-                        preset.model, preset.display_name, preset.description
-                    )),
-                    ..Default::default()
-                }
-            })
-            .collect();
-
-        let provider_id_for_action = provider_id;
-        let provider_name_for_action = provider_name.clone();
-        items.push(SelectionItem {
-            name: "Custom model name".to_string(),
-            description: Some("Type a model id that this provider accepts.".to_string()),
-            actions: vec![Box::new(move |tx| {
-                tx.send(AppEvent::OpenCustomProviderModelPrompt {
-                    provider_id: provider_id_for_action.clone(),
-                    provider_name: provider_name_for_action.clone(),
-                    initial_text: None,
-                });
-            })],
-            dismiss_on_select: true,
-            keep_visible_during_search: true,
-            search_value: Some("custom manual typed model".to_string()),
-            ..Default::default()
-        });
-
-        let header = self.model_menu_header(
-            &format!("Select Model for {provider_name}"),
-            "Choose a listed model or type a model id.",
-        );
-        self.bottom_pane.show_selection_view(SelectionViewParams {
-            footer_hint: Some("Type to filter • Enter to select • Esc to dismiss".into()),
-            items,
-            header,
-            is_searchable: true,
-            search_placeholder: Some("Filter models".to_string()),
-            ..Default::default()
-        });
-    }
-
-    pub(crate) fn open_custom_model_prompt_for_provider(
-        &mut self,
-        provider_id: String,
-        provider_name: String,
-        initial_text: Option<String>,
-    ) {
-        let tx = self.app_event_tx.clone();
-        let view = CustomPromptView::new(
-            format!("{provider_name} model name"),
-            "Type any model id, then press Enter".to_string(),
-            initial_text.unwrap_or_default(),
-            Some("This will start a new chat with the selected provider.".to_string()),
-            Box::new(move |model: String| {
-                let model = model.trim().to_string();
-                if model.is_empty() {
-                    return;
-                }
-                tx.send(AppEvent::OpenHarnessPopupForProvider {
-                    provider_id: provider_id.clone(),
-                    provider_name: provider_name.clone(),
-                    model,
-                    effort: None,
-                });
-            }),
-        );
-        self.bottom_pane.show_view(Box::new(view));
-    }
-
-    pub(crate) fn open_reasoning_popup_for_provider(
-        &mut self,
-        provider_id: String,
-        provider_name: String,
-        preset: ModelPreset,
-    ) {
-        let default_effort = preset.default_reasoning_effort;
-        let supported = preset.supported_reasoning_efforts;
-        if supported.is_empty() {
-            self.app_event_tx
-                .send(AppEvent::OpenHarnessPopupForProvider {
-                    provider_id,
-                    provider_name,
-                    model: preset.model,
-                    effort: None,
-                });
-            return;
-        }
-
-        let choices: Vec<_> = supported
-            .iter()
-            .map(|option| {
-                let effort = option.effort.clone();
-                let mut label = Self::reasoning_effort_label(&effort);
-                if effort == default_effort {
-                    label.push_str(" (default)");
-                }
-                let description =
-                    (!option.description.is_empty()).then(|| option.description.to_string());
-                (label, Some(effort), description)
-            })
-            .collect();
-        let initial_selected_idx = choices
-            .iter()
-            .position(|(_, effort, _)| effort.as_ref() == Some(&default_effort));
-
-        let mut items = Vec::new();
-        for (label, effort, description) in choices {
-            let provider_id_for_action = provider_id.clone();
-            let provider_name_for_action = provider_name.clone();
-            let model = preset.model.clone();
-            items.push(SelectionItem {
-                name: label,
-                description,
-                actions: vec![Box::new(move |tx| {
-                    tx.send(AppEvent::OpenHarnessPopupForProvider {
-                        provider_id: provider_id_for_action.clone(),
-                        provider_name: provider_name_for_action.clone(),
-                        model: model.clone(),
-                        effort: effort.clone(),
-                    });
-                })],
-                dismiss_on_select: true,
-                ..Default::default()
-            });
-        }
-
-        let header = self.model_menu_header(
-            &format!("Select Reasoning Level for {}", preset.model),
-            &format!("{provider_name} will start a new chat with this selection."),
-        );
-        self.bottom_pane.show_selection_view(SelectionViewParams {
-            header,
-            footer_hint: Some(standard_popup_hint_line()),
-            items,
-            initial_selected_idx,
-            ..Default::default()
-        });
-    }
-
-    pub(crate) fn open_harness_popup(
-        &mut self,
-        model: String,
-        effort: Option<ReasoningEffortConfig>,
-    ) {
-        let provider_id = self.config.model_provider_id.clone();
-        let provider_name = self
-            .config
-            .model_providers
-            .get(provider_id.as_str())
-            .map(|provider| provider.name.clone())
-            .unwrap_or_else(|| provider_id.clone());
-        let provider = self.config.model_providers.get(provider_id.as_str());
-        let items = harness_selection_items(
-            provider_id,
-            provider_name.clone(),
-            provider,
-            model.clone(),
-            effort,
-            /*include_all_harnesses*/ true,
-        );
-        let header = self.model_menu_header(
-            "Select Tool Harness",
-            &format!("{provider_name} / {model} will start a new chat."),
-        );
-        self.bottom_pane.show_selection_view(SelectionViewParams {
-            footer_hint: Some(standard_popup_hint_line()),
-            items,
-            header,
-            ..Default::default()
-        });
-    }
-
-    pub(crate) fn open_harness_popup_for_provider(
-        &mut self,
-        provider_id: String,
-        provider_name: String,
-        model: String,
-        effort: Option<ReasoningEffortConfig>,
-    ) {
-        let provider = self.config.model_providers.get(provider_id.as_str());
-        let items = harness_selection_items(
-            provider_id,
-            provider_name.clone(),
-            provider,
-            model.clone(),
-            effort,
-            /*include_all_harnesses*/ false,
-        );
-        let header = self.model_menu_header(
-            "Select Tool Harness",
-            &format!("{provider_name} / {model} will start a new chat."),
-        );
-        self.bottom_pane.show_selection_view(SelectionViewParams {
-            footer_hint: Some(standard_popup_hint_line()),
-            items,
-            header,
-            ..Default::default()
-        });
-    }
-}
-
-fn provider_sort_priority(provider_id: &str) -> u16 {
-    bundled_provider_catalog_entry(provider_id).map_or(u16::MAX, |entry| entry.sort_priority)
-}
-
-fn single_supported_reasoning_effort(
-    preset: &ModelPreset,
-) -> Option<Option<ReasoningEffortConfig>> {
-    if preset.supported_reasoning_efforts.is_empty() {
-        return Some(None);
-    }
-
-    match preset.supported_reasoning_efforts.as_slice() {
-        [only] => Some(Some(only.effort.clone())),
-        _ => None,
-    }
-}
-
-fn provider_description(
-    provider_id: &str,
-    provider: &codex_model_provider_info::ModelProviderInfo,
-) -> String {
-    let description = if provider_id == KIMI_CODE_PROVIDER_ID {
-        "Sign in with Kimi Code".to_string()
-    } else if provider.requires_openai_auth {
-        "Sign in with ChatGPT".to_string()
-    } else if let Some(env_key) = provider.env_key.as_deref() {
-        format!("Use {env_key} or paste a key")
-    } else if provider.auth.is_some() || provider.experimental_bearer_token.is_some() {
-        "Auth configured".to_string()
-    } else {
-        match provider.wire_api {
-            WireApi::Responses => "No API key required".to_string(),
-            WireApi::Chat => "Chat-compatible endpoint".to_string(),
-            WireApi::Messages => "Anthropic Messages endpoint".to_string(),
-        }
-    };
-    let harness = default_harness_for_provider_model(provider_id, provider, /*model*/ None);
-    harness.map_or(description.clone(), |harness| {
-        format!("{description} | Harness: {harness}")
-    })
-}
-
-fn provider_model_description(
-    provider: Option<&codex_model_provider_info::ModelProviderInfo>,
-    provider_id: &str,
-    provider_name: &str,
-    model: &str,
-    description: &str,
-) -> Option<String> {
-    let harness = provider.and_then(|provider| {
-        default_harness_for_provider_model(provider_id, provider, Some(model))
-    });
-    match (description.is_empty(), harness) {
-        (true, None) => None,
-        (true, Some(harness)) => Some(format!("Harness: {harness}")),
-        (false, None) => Some(description.to_string()),
-        (false, Some(harness)) => Some(format!("{description} | Harness: {harness}")),
-    }
-    .or_else(|| Some(format!("Provider: {provider_name}")))
-}
-
-fn harness_selection_items(
-    provider_id: String,
-    provider_name: String,
-    provider: Option<&codex_model_provider_info::ModelProviderInfo>,
-    model: String,
-    effort: Option<ReasoningEffortConfig>,
-    include_all_harnesses: bool,
-) -> Vec<SelectionItem> {
-    let choices = harness_choices_for_provider_model(
-        provider_id.as_str(),
-        provider,
-        model.as_str(),
-        include_all_harnesses,
-    );
-    choices
-        .into_iter()
-        .map(|choice| {
-            let provider_id = provider_id.clone();
-            let provider_name = provider_name.clone();
-            let model = model.clone();
-            let effort = effort.clone();
-            let harness = choice.stored.clone();
-            let actions: Vec<SelectionAction> = vec![Box::new(move |tx| {
-                tx.send(AppEvent::PersistProviderModelSelection {
-                    provider_id: provider_id.clone(),
-                    provider_name: provider_name.clone(),
-                    model: model.clone(),
-                    effort: effort.clone(),
-                    harness: harness.clone(),
-                });
-            })];
-            SelectionItem {
-                name: choice.label,
-                description: Some(choice.description),
-                is_current: false,
-                actions,
-                dismiss_on_select: true,
-                ..Default::default()
-            }
-        })
-        .collect()
-}
-
-struct HarnessChoice {
-    stored: Option<String>,
-    label: String,
-    description: String,
-}
-
-fn harness_choices_for_provider_model(
-    provider_id: &str,
-    provider: Option<&codex_model_provider_info::ModelProviderInfo>,
-    model: &str,
-    include_all_harnesses: bool,
-) -> Vec<HarnessChoice> {
-    let wire_api = provider
-        .map(|provider| provider.wire_api)
-        .unwrap_or_default();
-    let recommended = provider
-        .and_then(|provider| default_harness_for_provider_model(provider_id, provider, Some(model)))
-        .unwrap_or("");
-    let all_harnesses = [
-        "",
-        "claude-code",
-        "claude-code-bare",
-        "kimi-code",
-        "kimi-cli",
-        "qwen-code",
-        "deepseek-tui",
-        "mini-swe-agent",
-        "opencode",
-        "swe-agent",
-        "terminus-2",
-        "minimal",
-    ];
-    let mut choices = if include_all_harnesses {
-        all_harnesses.to_vec()
-    } else {
-        match wire_api {
-            WireApi::Messages => vec!["claude-code", "claude-code-bare"],
-            WireApi::Chat => all_harnesses.to_vec(),
-            WireApi::Responses => vec![""],
-        }
-    };
-    choices.sort_by_key(|harness| usize::from(*harness != recommended));
-    choices
-        .into_iter()
-        .map(|harness| harness_choice(harness, harness == recommended))
-        .collect()
-}
-
-fn harness_choice(harness: &str, is_recommended: bool) -> HarnessChoice {
-    let base_label = match harness {
-        "" => native_harness_label(Product::current()),
-        "claude-code" => "Claude Code",
-        "claude-code-bare" => "Claude Code Bare",
-        "kimi-code" => "Kimi Code",
-        "kimi-cli" => "Kimi CLI",
-        "qwen-code" => "Qwen Code",
-        "deepseek-tui" => "DeepSeek TUI",
-        "mini-swe-agent" => "mini-swe-agent",
-        "opencode" => "opencode",
-        "swe-agent" => "SWE-agent",
-        "terminus-2" => "Terminus 2",
-        "minimal" => "Minimal",
-        other => other,
-    };
-    let label = if is_recommended {
-        format!("{base_label} (recommended)")
-    } else {
-        base_label.to_string()
-    };
-    let description = match harness {
-        "" => {
-            return HarnessChoice {
-                stored: None,
-                label,
-                description: format!(
-                    "Use the native {} tool harness.",
-                    native_harness_label(Product::current())
-                ),
-            };
-        }
-        "claude-code" => "Use the Claude Code-style tool harness.",
-        "claude-code-bare" => "Use the lean Claude Code-style harness.",
-        "kimi-code" => "Use the current Kimi Code-style tool harness.",
-        "kimi-cli" => "Use the Kimi CLI-style tool harness.",
-        "qwen-code" => "Use the Qwen Code-style tool harness.",
-        "deepseek-tui" => "Use the DeepSeek TUI-style tool harness.",
-        "mini-swe-agent" => "Use the mini-swe-agent-style tool harness.",
-        "opencode" => "Use the opencode-style tool harness.",
-        "swe-agent" => "Use the SWE-agent-style tool harness.",
-        "terminus-2" => "Use the Terminus 2-style terminal harness.",
-        "minimal" => "Use a minimal shell-oriented tool harness.",
-        _ => "Use this configured tool harness.",
-    }
-    .to_string();
-    HarnessChoice {
-        stored: (!harness.is_empty()).then(|| harness.to_string()),
-        label,
-        description,
-    }
-}
-
-fn native_harness_label(product: Product) -> &'static str {
-    match product {
-        Product::Codex => "Codex",
-        Product::OpenInterpreter => "Open Interpreter",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use codex_model_provider_info::ModelProviderInfo;
-    use codex_model_provider_info::WireApi;
-
-    use super::harness_choices_for_provider_model;
-
-    #[test]
-    fn standalone_harness_picker_shows_all_harnesses_for_responses_models() {
-        let provider = ModelProviderInfo {
-            wire_api: WireApi::Responses,
-            ..Default::default()
-        };
-
-        let choices = harness_choices_for_provider_model(
-            "openai",
-            Some(&provider),
-            "gpt-5.5",
-            /*include_all_harnesses*/ true,
-        )
-        .into_iter()
-        .map(|choice| choice.label)
-        .collect::<Vec<_>>();
-
-        assert_eq!(
-            choices,
-            vec![
-                "Codex (recommended)",
-                "Claude Code",
-                "Claude Code Bare",
-                "Kimi Code",
-                "Kimi CLI",
-                "Qwen Code",
-                "DeepSeek TUI",
-                "mini-swe-agent",
-                "opencode",
-                "SWE-agent",
-                "Terminus 2",
-                "Minimal",
-            ]
-        );
-    }
-
-    #[test]
-    fn kimi_providers_recommend_current_kimi_code_harness() {
-        let provider = ModelProviderInfo {
-            name: "Kimi For Coding".to_string(),
-            base_url: Some("https://api.kimi.com/coding/v1".to_string()),
-            wire_api: WireApi::Chat,
-            ..Default::default()
-        };
-
-        let choices = harness_choices_for_provider_model(
-            "kimi-for-coding",
-            Some(&provider),
-            "k3",
-            /*include_all_harnesses*/ false,
-        );
-
-        assert_eq!(choices[0].label, "Kimi Code (recommended)");
-        assert_eq!(choices[0].stored.as_deref(), Some("kimi-code"));
-        insta::assert_snapshot!(
-            choices
-                .iter()
-                .map(|choice| format!("{}  {}", choice.label, choice.description))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            @r###"
-        Kimi Code (recommended)  Use the current Kimi Code-style tool harness.
-        Codex  Use the native Codex tool harness.
-        Claude Code  Use the Claude Code-style tool harness.
-        Claude Code Bare  Use the lean Claude Code-style harness.
-        Kimi CLI  Use the Kimi CLI-style tool harness.
-        Qwen Code  Use the Qwen Code-style tool harness.
-        DeepSeek TUI  Use the DeepSeek TUI-style tool harness.
-        mini-swe-agent  Use the mini-swe-agent-style tool harness.
-        opencode  Use the opencode-style tool harness.
-        SWE-agent  Use the SWE-agent-style tool harness.
-        Terminus 2  Use the Terminus 2-style terminal harness.
-        Minimal  Use a minimal shell-oriented tool harness.
-        "###
-        );
-    }
-
-    #[test]
-    fn provider_scoped_harness_picker_keeps_responses_native_only() {
-        let provider = ModelProviderInfo {
-            wire_api: WireApi::Responses,
-            ..Default::default()
-        };
-
-        let choices = harness_choices_for_provider_model(
-            "openai",
-            Some(&provider),
-            "gpt-5.5",
-            /*include_all_harnesses*/ false,
-        );
-
-        assert_eq!(
-            choices
-                .into_iter()
-                .map(|choice| choice.label)
-                .collect::<Vec<_>>(),
-            vec!["Codex (recommended)"]
-        );
     }
 }

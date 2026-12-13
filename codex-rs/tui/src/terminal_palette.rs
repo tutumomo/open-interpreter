@@ -1,24 +1,7 @@
 use crate::color::perceptual_distance;
-use codex_terminal_detection::TerminalName;
-use codex_terminal_detection::terminal_info;
+pub use crate::terminal_capabilities::StdoutColorLevel;
+pub use crate::terminal_capabilities::stdout_color_level;
 use ratatui::style::Color;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StdoutColorLevel {
-    TrueColor,
-    Ansi256,
-    Ansi16,
-    Unknown,
-}
-
-pub fn stdout_color_level() -> StdoutColorLevel {
-    match supports_color::on_cached(supports_color::Stream::Stdout) {
-        Some(level) if level.has_16m => StdoutColorLevel::TrueColor,
-        Some(level) if level.has_256 => StdoutColorLevel::Ansi256,
-        Some(_) => StdoutColorLevel::Ansi16,
-        None => StdoutColorLevel::Unknown,
-    }
-}
 
 #[allow(clippy::disallowed_methods)]
 pub fn rgb_color((r, g, b): (u8, u8, u8)) -> Color {
@@ -40,33 +23,14 @@ pub fn best_color_for_level(target: (u8, u8, u8), color_level: StdoutColorLevel)
     best_color_for_color_level(target, color_level)
 }
 
-fn effective_stdout_color_level() -> StdoutColorLevel {
-    stdout_color_level_for_terminal(
-        stdout_color_level(),
-        terminal_info().name,
-        std::env::var_os("WT_SESSION").is_some(),
-        std::env::var_os("FORCE_COLOR").is_some(),
-    )
-}
-
-fn stdout_color_level_for_terminal(
-    stdout_level: StdoutColorLevel,
-    terminal_name: TerminalName,
-    has_wt_session: bool,
-    has_force_color_override: bool,
-) -> StdoutColorLevel {
-    if has_wt_session && !has_force_color_override {
+pub(crate) fn effective_stdout_color_level() -> StdoutColorLevel {
+    // A scoped probe result fixes the test terminal at truecolor, including a failed probe.
+    #[cfg(test)]
+    if TEST_DEFAULT_COLORS.with(|colors| colors.get().is_some()) {
         return StdoutColorLevel::TrueColor;
     }
 
-    if stdout_level == StdoutColorLevel::Ansi16
-        && terminal_name == TerminalName::WindowsTerminal
-        && !has_force_color_override
-    {
-        StdoutColorLevel::TrueColor
-    } else {
-        stdout_level
-    }
+    crate::terminal_capabilities::terminal_color_level()
 }
 
 fn best_color_for_color_level(target: (u8, u8, u8), color_level: StdoutColorLevel) -> Color {
@@ -83,22 +47,88 @@ fn best_color_for_color_level(target: (u8, u8, u8), color_level: StdoutColorLeve
     }
 }
 
-pub fn requery_default_colors() {
-    imp::requery_default_colors();
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct DefaultColors {
+    pub(crate) fg: Option<(u8, u8, u8)>,
+    pub(crate) bg: (u8, u8, u8),
 }
 
-#[derive(Clone, Copy)]
-pub struct DefaultColors {
-    fg: (u8, u8, u8),
-    bg: (u8, u8, u8),
+#[cfg(unix)]
+pub(crate) const DEFAULT_COLOR_QUERY: &[u8] = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
+
+/// One query's replies. A usable background is sufficient for the composer tint.
+#[cfg(any(unix, test))]
+#[derive(Default)]
+pub(crate) struct ColorReplies {
+    fg: Option<(u8, u8, u8)>,
+    bg: Option<(u8, u8, u8)>,
+}
+
+#[cfg(any(unix, test))]
+impl ColorReplies {
+    pub(crate) fn record(&mut self, slot: u8, rgb: (u8, u8, u8)) {
+        match slot {
+            10 => self.fg = Some(rgb),
+            11 => self.bg = Some(rgb),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn colors(self) -> Option<DefaultColors> {
+        Some(DefaultColors {
+            fg: self.fg,
+            bg: self.bg?,
+        })
+    }
+}
+
+#[cfg(any(windows, test))]
+impl From<crate::terminal_probe::DefaultColors> for DefaultColors {
+    fn from(colors: crate::terminal_probe::DefaultColors) -> Self {
+        Self {
+            fg: Some(colors.fg),
+            bg: colors.bg,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DEFAULT_COLORS: std::cell::Cell<Option<Option<DefaultColors>>> = const {
+        std::cell::Cell::new(None)
+    };
 }
 
 pub fn default_colors() -> Option<DefaultColors> {
+    #[cfg(test)]
+    if let Some(colors) = TEST_DEFAULT_COLORS.with(std::cell::Cell::get) {
+        return colors;
+    }
+
     imp::default_colors()
 }
 
+/// Scope a terminal palette (or its absence) to the current test thread while rendering a widget.
+#[cfg(test)]
+pub(crate) fn with_test_default_colors<T>(
+    colors: impl Into<Option<crate::terminal_probe::DefaultColors>>,
+    render: impl FnOnce() -> T,
+) -> T {
+    with_test_palette(colors.into().map(DefaultColors::from), render)
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_palette<T>(colors: Option<DefaultColors>, render: impl FnOnce() -> T) -> T {
+    TEST_DEFAULT_COLORS.with(|override_colors| {
+        let previous = override_colors.replace(Some(colors));
+        let result = render();
+        override_colors.set(previous);
+        result
+    })
+}
+
 pub fn default_fg() -> Option<(u8, u8, u8)> {
-    default_colors().map(|c| c.fg)
+    default_colors().and_then(|c| c.fg)
 }
 
 pub fn default_bg() -> Option<(u8, u8, u8)> {
@@ -106,18 +136,13 @@ pub fn default_bg() -> Option<(u8, u8, u8)> {
 }
 
 #[cfg(any(unix, windows))]
-pub(crate) fn set_default_colors_from_startup_probe(
-    colors: Option<crate::terminal_probe::DefaultColors>,
-) {
-    imp::set_default_colors_from_startup_probe(colors);
+pub(crate) fn set_default_colors(colors: Option<DefaultColors>) -> bool {
+    imp::set_default_colors(colors)
 }
 
-#[cfg(all(unix, not(test)))]
+#[cfg(any(all(unix, not(test)), windows))]
 mod imp {
     use super::DefaultColors;
-    use crossterm::style::Color as CrosstermColor;
-    use crossterm::style::query_background_color;
-    use crossterm::style::query_foreground_color;
     use std::sync::Mutex;
     use std::sync::OnceLock;
 
@@ -156,39 +181,12 @@ mod imp {
         cache.get_or_init_with(query_default_colors)
     }
 
-    pub(super) fn set_default_colors_from_startup_probe(
-        colors: Option<crate::terminal_probe::DefaultColors>,
-    ) {
-        if let Ok(mut cache) = default_colors_cache().lock() {
-            cache.value = colors.map(|colors| DefaultColors {
-                fg: colors.fg,
-                bg: colors.bg,
-            });
-            cache.attempted = true;
-        }
-    }
-
-    pub(super) fn requery_default_colors() {
-        if let Ok(mut cache) = default_colors_cache().lock() {
-            // Don't try to refresh if the cache is already attempted and failed.
-            if cache.attempted && cache.value.is_none() {
-                return;
-            }
-
-            // Focus events arrive after crossterm's event stream is active. Requery through
-            // crossterm here so unrelated input stays in crossterm's skipped-event queue instead
-            // of being consumed by the bounded startup probe's direct tty reads.
-            let fg = query_foreground_color()
-                .ok()
-                .flatten()
-                .and_then(color_to_tuple);
-            let bg = query_background_color()
-                .ok()
-                .flatten()
-                .and_then(color_to_tuple);
-            cache.value = fg.zip(bg).map(|(fg, bg)| DefaultColors { fg, bg });
-            cache.attempted = true;
-        }
+    pub(super) fn set_default_colors(colors: Option<DefaultColors>) -> bool {
+        let Ok(mut cache) = default_colors_cache().lock() else {
+            return false;
+        };
+        cache.attempted = true;
+        std::mem::replace(&mut cache.value, colors) != colors
     }
 
     /// Queries terminal default colors through the bounded startup probe path.
@@ -200,83 +198,6 @@ mod imp {
         crate::terminal_probe::default_colors(crate::terminal_probe::DEFAULT_TIMEOUT)
             .ok()
             .flatten()
-            .map(|colors| DefaultColors {
-                fg: colors.fg,
-                bg: colors.bg,
-            })
-    }
-
-    fn color_to_tuple(color: CrosstermColor) -> Option<(u8, u8, u8)> {
-        match color {
-            CrosstermColor::Rgb { r, g, b } => Some((r, g, b)),
-            _ => None,
-        }
-    }
-}
-
-#[cfg(windows)]
-mod imp {
-    use super::DefaultColors;
-    use std::sync::Mutex;
-    use std::sync::OnceLock;
-
-    struct Cache<T> {
-        attempted: bool,
-        value: Option<T>,
-    }
-
-    impl<T> Default for Cache<T> {
-        fn default() -> Self {
-            Self {
-                attempted: false,
-                value: None,
-            }
-        }
-    }
-
-    impl<T: Copy> Cache<T> {
-        fn get_or_init_with(&mut self, mut init: impl FnMut() -> Option<T>) -> Option<T> {
-            if !self.attempted {
-                self.value = init();
-                self.attempted = true;
-            }
-            self.value
-        }
-    }
-
-    fn default_colors_cache() -> &'static Mutex<Cache<DefaultColors>> {
-        static CACHE: OnceLock<Mutex<Cache<DefaultColors>>> = OnceLock::new();
-        CACHE.get_or_init(|| Mutex::new(Cache::default()))
-    }
-
-    pub(super) fn default_colors() -> Option<DefaultColors> {
-        let cache = default_colors_cache();
-        let mut cache = cache.lock().ok()?;
-        cache.get_or_init_with(query_default_colors)
-    }
-
-    pub(super) fn set_default_colors_from_startup_probe(
-        colors: Option<crate::terminal_probe::DefaultColors>,
-    ) {
-        if let Ok(mut cache) = default_colors_cache().lock() {
-            cache.value = colors.map(|colors| DefaultColors {
-                fg: colors.fg,
-                bg: colors.bg,
-            });
-            cache.attempted = true;
-        }
-    }
-
-    pub(super) fn requery_default_colors() {}
-
-    fn query_default_colors() -> Option<DefaultColors> {
-        crate::terminal_probe::default_colors(crate::terminal_probe::DEFAULT_TIMEOUT)
-            .ok()
-            .flatten()
-            .map(|colors| DefaultColors {
-                fg: colors.fg,
-                bg: colors.bg,
-            })
     }
 }
 
@@ -289,12 +210,9 @@ mod imp {
     }
 
     #[cfg(any(unix, windows))]
-    pub(super) fn set_default_colors_from_startup_probe(
-        _colors: Option<crate::terminal_probe::DefaultColors>,
-    ) {
+    pub(super) fn set_default_colors(_colors: Option<DefaultColors>) -> bool {
+        false
     }
-
-    pub(super) fn requery_default_colors() {}
 }
 
 /// The subset of Xterm colors that are usually consistent across terminals.
@@ -583,45 +501,6 @@ mod tests {
         assert_eq!(
             best_color_for_color_level((12, 34, 56), StdoutColorLevel::Ansi16),
             Color::Reset
-        );
-    }
-
-    #[test]
-    fn windows_terminal_wt_session_promotes_to_truecolor() {
-        assert_eq!(
-            stdout_color_level_for_terminal(
-                StdoutColorLevel::Ansi16,
-                TerminalName::Unknown,
-                /*has_wt_session*/ true,
-                /*has_force_color_override*/ false,
-            ),
-            StdoutColorLevel::TrueColor
-        );
-    }
-
-    #[test]
-    fn windows_terminal_name_promotes_ansi16_to_truecolor() {
-        assert_eq!(
-            stdout_color_level_for_terminal(
-                StdoutColorLevel::Ansi16,
-                TerminalName::WindowsTerminal,
-                /*has_wt_session*/ false,
-                /*has_force_color_override*/ false,
-            ),
-            StdoutColorLevel::TrueColor
-        );
-    }
-
-    #[test]
-    fn force_color_keeps_reported_stdout_level() {
-        assert_eq!(
-            stdout_color_level_for_terminal(
-                StdoutColorLevel::Ansi16,
-                TerminalName::WindowsTerminal,
-                /*has_wt_session*/ true,
-                /*has_force_color_override*/ true,
-            ),
-            StdoutColorLevel::Ansi16
         );
     }
 }

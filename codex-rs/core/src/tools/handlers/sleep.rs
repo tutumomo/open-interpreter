@@ -1,3 +1,5 @@
+use crate::SleepRequest;
+use crate::context::CurrentTimeUnavailable;
 use crate::function_tool::FunctionCallError;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolInvocation;
@@ -6,12 +8,15 @@ use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
-use codex_protocol::items::SleepItem;
+use codex_extension_items::ExtensionItem;
+use codex_extension_items::sleep::SleepItem;
+use codex_features::Feature;
 use codex_protocol::items::TurnItem;
 use codex_tools::JsonSchema;
 use codex_tools::ResponsesApiNamespace;
 use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ResponsesApiTool;
+use codex_tools::ToolExposure;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 use serde::Deserialize;
@@ -67,6 +72,10 @@ impl ToolExecutor<ToolInvocation> for SleepHandler {
         create_sleep_tool()
     }
 
+    fn exposure(&self) -> ToolExposure {
+        ToolExposure::DirectModelOnly
+    }
+
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
             let ToolInvocation {
@@ -89,10 +98,10 @@ impl ToolExecutor<ToolInvocation> for SleepHandler {
             }
 
             let started = Instant::now();
-            let item = TurnItem::Sleep(SleepItem {
-                id: call_id,
+            let item = TurnItem::Extension(ExtensionItem::Sleep(SleepItem {
+                id: call_id.into(),
                 duration_ms: args.duration_ms,
-            });
+            }));
             session.emit_turn_item_started(turn.as_ref(), &item).await;
             let turn_state = session
                 .input_queue
@@ -102,36 +111,40 @@ impl ToolExecutor<ToolInvocation> for SleepHandler {
                 .input_queue
                 .subscribe_activity(turn_state.as_deref())
                 .await;
-            let sleep_result: Result<bool, FunctionCallError> = if pending_activity.is_some() {
+            let sleep_result = if pending_activity.is_some() {
                 Ok(true)
             } else {
-                let sleep = session
-                    .services
-                    .time_provider
-                    .sleep(session.thread_id, Duration::from_millis(args.duration_ms));
+                let sleep = session.services.time_provider.sleep(SleepRequest {
+                    thread_id: session.thread_id,
+                    turn_id: turn.sub_id.clone(),
+                    call_id: item.id(),
+                    duration: Duration::from_millis(args.duration_ms),
+                });
                 tokio::pin!(sleep);
                 tokio::select! {
-                    result = &mut sleep => result
-                        .map(|()| false)
-                        .map_err(|err| {
-                            FunctionCallError::Fatal(format!("failed to sleep: {err:#}"))
-                        }),
+                    result = &mut sleep => result.map(|()| false),
                     result = activity_rx.changed() => {
                         if result.is_ok() {
                             Ok(true)
                         } else {
-                            sleep
-                                .await
-                                .map(|()| false)
-                                .map_err(|err| {
-                                    FunctionCallError::Fatal(format!("failed to sleep: {err:#}"))
-                                })
+                            sleep.await.map(|()| false)
                         }
                     }
                 }
             };
             session.emit_turn_item_completed(turn.as_ref(), item).await;
-            let interrupted = sleep_result?;
+            let interrupted = sleep_result.map_err(|err| {
+                if turn.config.features.enabled(Feature::NonfatalClockReadErrors) {
+                    tracing::error!(
+                        thread_id = %session.thread_id,
+                        turn_id = %turn.sub_id,
+                        "failed to read current time for the sleep tool; the clock provider may be stalled"
+                    );
+                    FunctionCallError::RespondToModel(CurrentTimeUnavailable::MESSAGE.to_string())
+                } else {
+                    FunctionCallError::Fatal(format!("failed to sleep: {err:#}"))
+                }
+            })?;
 
             let message = if interrupted {
                 "Sleep interrupted by new input."
@@ -147,4 +160,8 @@ impl ToolExecutor<ToolInvocation> for SleepHandler {
     }
 }
 
-impl CoreToolRuntime for SleepHandler {}
+impl CoreToolRuntime for SleepHandler {
+    fn is_builtin_control_tool(&self) -> bool {
+        true
+    }
+}

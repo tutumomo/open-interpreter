@@ -2,7 +2,7 @@
 source: tui/src/bottom_pane/chat_composer.rs
 expression: terminal.backend()
 ---
-"────────────────────────────────────────────────────────────────────────────────────────────────────"
+"                                                                                                    "
 "› Ask Codex to do anything                                                                          "
 "                                                                                                    "
 "                                                                                                    "
@@ -10,4 +10,4 @@ expression: terminal.backend()
 "                                                                                                    "
 "                                                                                                    "
 "                                                                                                    "
-"  ctrl + c again to quit                                                                            "
+"  ⌃c again to quit                                                                                  "

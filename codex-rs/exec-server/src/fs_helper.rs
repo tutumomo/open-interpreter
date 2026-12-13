@@ -1,19 +1,31 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use codex_exec_server_protocol::JSONRPCErrorError;
+use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::io;
 
+use crate::CapabilityRootsDiscoverParams;
+use crate::CapabilityRootsDiscoverResponse;
 use crate::CopyOptions;
 use crate::CreateDirectoryOptions;
+use crate::DiscoverV2CapabilitiesResponse;
 use crate::ExecutorFileSystem;
+use crate::GetMetadataOptions;
+use crate::ReadFileOptions;
 use crate::RemoveOptions;
+use crate::WriteFileOptions;
+use crate::discover_v2::capability_discoveries::load_capability_discovery_batch;
+use crate::discover_v2::capability_locations::CapabilityLocation;
 use crate::local_file_system::DirectFileSystem;
+use crate::protocol::CAPABILITY_ROOTS_DISCOVER_METHOD;
 use crate::protocol::FS_CANONICALIZE_METHOD;
 use crate::protocol::FS_COPY_METHOD;
 use crate::protocol::FS_CREATE_DIRECTORY_METHOD;
+use crate::protocol::FS_GET_METADATA_BATCH_METHOD;
 use crate::protocol::FS_GET_METADATA_METHOD;
+use crate::protocol::FS_OPEN_METHOD;
 use crate::protocol::FS_READ_DIRECTORY_METHOD;
 use crate::protocol::FS_READ_FILE_METHOD;
 use crate::protocol::FS_REMOVE_METHOD;
@@ -25,8 +37,11 @@ use crate::protocol::FsCopyParams;
 use crate::protocol::FsCopyResponse;
 use crate::protocol::FsCreateDirectoryParams;
 use crate::protocol::FsCreateDirectoryResponse;
+use crate::protocol::FsGetMetadataBatchParams;
+use crate::protocol::FsGetMetadataBatchResponse;
 use crate::protocol::FsGetMetadataParams;
 use crate::protocol::FsGetMetadataResponse;
+use crate::protocol::FsOpenMode;
 use crate::protocol::FsReadDirectoryEntry;
 use crate::protocol::FsReadDirectoryParams;
 use crate::protocol::FsReadDirectoryResponse;
@@ -47,6 +62,15 @@ pub const CODEX_FS_HELPER_ARG1: &str = "--codex-run-as-fs-helper";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operation", content = "params")]
 pub(crate) enum FsHelperRequest {
+    #[serde(rename = "capabilities/loadDiscoveries")]
+    LoadCapabilityDiscoveries {
+        locations: Vec<CapabilityLocation>,
+        warnings: Vec<String>,
+    },
+    #[serde(rename = "capabilityRoots/discoverV1")]
+    DiscoverCapabilityRoots(CapabilityRootsDiscoverParams),
+    #[serde(rename = "fs/open")]
+    Open(FsHelperOpenParams),
     #[serde(rename = "fs/readFile")]
     ReadFile(FsReadFileParams),
     #[serde(rename = "fs/writeFile")]
@@ -55,6 +79,8 @@ pub(crate) enum FsHelperRequest {
     CreateDirectory(FsCreateDirectoryParams),
     #[serde(rename = "fs/getMetadata")]
     GetMetadata(FsGetMetadataParams),
+    #[serde(rename = "fs/getMetadataBatch")]
+    GetMetadataBatch(FsGetMetadataBatchParams),
     #[serde(rename = "fs/canonicalize")]
     Canonicalize(FsCanonicalizeParams),
     #[serde(rename = "fs/readDirectory")]
@@ -67,6 +93,31 @@ pub(crate) enum FsHelperRequest {
     Copy(FsCopyParams),
 }
 
+impl FsHelperRequest {
+    /// Only replayable reads can share a helper. Handle transfers stay one-shot.
+    pub(crate) fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::ReadFile(_)
+                | Self::ReadDirectory(_)
+                | Self::GetMetadata(_)
+                | Self::GetMetadataBatch(_)
+                | Self::Canonicalize(_)
+                | Self::Walk(_)
+                | Self::LoadCapabilityDiscoveries { .. }
+                | Self::DiscoverCapabilityRoots(_)
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FsHelperOpenParams {
+    pub(crate) path: PathUri,
+    #[serde(default)]
+    pub(crate) mode: FsOpenMode,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "payload", rename_all = "camelCase")]
 pub(crate) enum FsHelperResponse {
@@ -75,8 +126,25 @@ pub(crate) enum FsHelperResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FsHelperOpenResponse {
+    // Windows duplicates the handle from the helper process.
+    #[cfg(windows)]
+    pub(crate) process_id: u32,
+    // Unix passes the fd directly instead.
+    #[cfg(windows)]
+    pub(crate) file_handle: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "operation", content = "response")]
 pub(crate) enum FsHelperPayload {
+    #[serde(rename = "capabilities/loadDiscoveries")]
+    LoadCapabilityDiscoveries(DiscoverV2CapabilitiesResponse),
+    #[serde(rename = "capabilityRoots/discoverV1")]
+    DiscoverCapabilityRoots(CapabilityRootsDiscoverResponse),
+    #[serde(rename = "fs/open")]
+    Open(FsHelperOpenResponse),
     #[serde(rename = "fs/readFile")]
     ReadFile(FsReadFileResponse),
     #[serde(rename = "fs/writeFile")]
@@ -85,6 +153,8 @@ pub(crate) enum FsHelperPayload {
     CreateDirectory(FsCreateDirectoryResponse),
     #[serde(rename = "fs/getMetadata")]
     GetMetadata(FsGetMetadataResponse),
+    #[serde(rename = "fs/getMetadataBatch")]
+    GetMetadataBatch(FsGetMetadataBatchResponse),
     #[serde(rename = "fs/canonicalize")]
     Canonicalize(FsCanonicalizeResponse),
     #[serde(rename = "fs/readDirectory")]
@@ -100,15 +170,43 @@ pub(crate) enum FsHelperPayload {
 impl FsHelperPayload {
     fn operation(&self) -> &'static str {
         match self {
+            Self::LoadCapabilityDiscoveries(_) => "capabilities/loadDiscoveries",
+            Self::DiscoverCapabilityRoots(_) => CAPABILITY_ROOTS_DISCOVER_METHOD,
+            Self::Open(_) => FS_OPEN_METHOD,
             Self::ReadFile(_) => FS_READ_FILE_METHOD,
             Self::WriteFile(_) => FS_WRITE_FILE_METHOD,
             Self::CreateDirectory(_) => FS_CREATE_DIRECTORY_METHOD,
             Self::GetMetadata(_) => FS_GET_METADATA_METHOD,
+            Self::GetMetadataBatch(_) => FS_GET_METADATA_BATCH_METHOD,
             Self::Canonicalize(_) => FS_CANONICALIZE_METHOD,
             Self::ReadDirectory(_) => FS_READ_DIRECTORY_METHOD,
             Self::Walk(_) => FS_WALK_METHOD,
             Self::Remove(_) => FS_REMOVE_METHOD,
             Self::Copy(_) => FS_COPY_METHOD,
+        }
+    }
+
+    pub(crate) fn expect_capability_discoveries(
+        self,
+    ) -> Result<DiscoverV2CapabilitiesResponse, JSONRPCErrorError> {
+        match self {
+            Self::LoadCapabilityDiscoveries(discovery) => Ok(discovery),
+            other => Err(unexpected_response(
+                "capabilities/loadDiscoveries",
+                other.operation(),
+            )),
+        }
+    }
+
+    pub(crate) fn expect_capability_roots_discover(
+        self,
+    ) -> Result<CapabilityRootsDiscoverResponse, JSONRPCErrorError> {
+        match self {
+            Self::DiscoverCapabilityRoots(response) => Ok(response),
+            other => Err(unexpected_response(
+                CAPABILITY_ROOTS_DISCOVER_METHOD,
+                other.operation(),
+            )),
         }
     }
 
@@ -143,6 +241,18 @@ impl FsHelperPayload {
             Self::GetMetadata(response) => Ok(response),
             other => Err(unexpected_response(
                 FS_GET_METADATA_METHOD,
+                other.operation(),
+            )),
+        }
+    }
+
+    pub(crate) fn expect_get_metadata_batch(
+        self,
+    ) -> Result<FsGetMetadataBatchResponse, JSONRPCErrorError> {
+        match self {
+            Self::GetMetadataBatch(response) => Ok(response),
+            other => Err(unexpected_response(
+                FS_GET_METADATA_BATCH_METHOD,
                 other.operation(),
             )),
         }
@@ -201,11 +311,35 @@ fn unexpected_response(expected: &str, actual: &str) -> JSONRPCErrorError {
 pub(crate) async fn run_direct_request(
     request: FsHelperRequest,
 ) -> Result<FsHelperPayload, JSONRPCErrorError> {
-    let file_system = DirectFileSystem;
+    let file_system = DirectFileSystem::SANDBOX_HELPER;
     match request {
+        FsHelperRequest::LoadCapabilityDiscoveries {
+            locations,
+            warnings,
+        } => {
+            let response = load_capability_discovery_batch(&file_system, &locations, warnings)
+                .await
+                .map_err(map_fs_error)?;
+            Ok(FsHelperPayload::LoadCapabilityDiscoveries(response))
+        }
+        FsHelperRequest::DiscoverCapabilityRoots(params) => {
+            let response = crate::discover_capability_roots(&file_system, params)
+                .await
+                .map_err(|error| invalid_request(error.to_string()))?;
+            Ok(FsHelperPayload::DiscoverCapabilityRoots(response))
+        }
+        FsHelperRequest::Open(_) => Err(invalid_request(
+            "opening a file requires descriptor handoff".to_string(),
+        )),
         FsHelperRequest::ReadFile(params) => {
             let data = file_system
-                .read_file(&params.path, /*sandbox*/ None)
+                .read_file(
+                    &params.path,
+                    ReadFileOptions {
+                        follow_symlinks: params.follow_symlinks.unwrap_or(true),
+                    },
+                    /*sandbox*/ None,
+                )
                 .await
                 .map_err(map_fs_error)?;
             Ok(FsHelperPayload::ReadFile(FsReadFileResponse {
@@ -219,7 +353,14 @@ pub(crate) async fn run_direct_request(
                 ))
             })?;
             file_system
-                .write_file(&params.path, bytes, /*sandbox*/ None)
+                .write_file(
+                    &params.path,
+                    bytes,
+                    WriteFileOptions {
+                        follow_symlinks: params.follow_symlinks.unwrap_or(true),
+                    },
+                    /*sandbox*/ None,
+                )
                 .await
                 .map_err(map_fs_error)?;
             Ok(FsHelperPayload::WriteFile(FsWriteFileResponse {}))
@@ -230,6 +371,7 @@ pub(crate) async fn run_direct_request(
                     &params.path,
                     CreateDirectoryOptions {
                         recursive: params.recursive.unwrap_or(true),
+                        follow_symlinks: params.follow_symlinks.unwrap_or(true),
                     },
                     /*sandbox*/ None,
                 )
@@ -241,7 +383,13 @@ pub(crate) async fn run_direct_request(
         }
         FsHelperRequest::GetMetadata(params) => {
             let metadata = file_system
-                .get_metadata(&params.path, /*sandbox*/ None)
+                .get_metadata(
+                    &params.path,
+                    GetMetadataOptions {
+                        follow_symlinks: params.follow_symlinks.unwrap_or(true),
+                    },
+                    /*sandbox*/ None,
+                )
                 .await
                 .map_err(map_fs_error)?;
             Ok(FsHelperPayload::GetMetadata(FsGetMetadataResponse {
@@ -252,6 +400,21 @@ pub(crate) async fn run_direct_request(
                 created_at_ms: metadata.created_at_ms,
                 modified_at_ms: metadata.modified_at_ms,
             }))
+        }
+        FsHelperRequest::GetMetadataBatch(params) => {
+            let results = codex_file_system::resolve_metadata_batch(
+                &file_system,
+                &params.paths,
+                GetMetadataOptions {
+                    follow_symlinks: params.follow_symlinks.unwrap_or(true),
+                },
+                /*sandbox*/ None,
+            )
+            .await
+            .map_err(map_fs_error)?;
+            Ok(FsHelperPayload::GetMetadataBatch(encode_metadata_batch(
+                results,
+            )))
         }
         FsHelperRequest::Canonicalize(params) => {
             let path = file_system
@@ -292,6 +455,7 @@ pub(crate) async fn run_direct_request(
                     RemoveOptions {
                         recursive: params.recursive.unwrap_or(true),
                         force: params.force.unwrap_or(true),
+                        follow_symlinks: params.follow_symlinks.unwrap_or(true),
                     },
                     /*sandbox*/ None,
                 )
@@ -316,7 +480,35 @@ pub(crate) async fn run_direct_request(
     }
 }
 
-fn map_fs_error(err: io::Error) -> JSONRPCErrorError {
+pub(crate) fn encode_metadata_batch(
+    results: Vec<io::Result<crate::FileMetadata>>,
+) -> FsGetMetadataBatchResponse {
+    FsGetMetadataBatchResponse {
+        results: results
+            .into_iter()
+            .map(|result| result.map_err(map_fs_error))
+            .collect(),
+    }
+}
+
+pub(crate) fn decode_metadata_batch(
+    response: FsGetMetadataBatchResponse,
+    expected: usize,
+) -> io::Result<Vec<io::Result<crate::FileMetadata>>> {
+    if response.results.len() != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid metadata batch response",
+        ));
+    }
+    Ok(response
+        .results
+        .into_iter()
+        .map(|result| result.map_err(crate::sandboxed_file_system::map_sandbox_error))
+        .collect())
+}
+
+pub(crate) fn map_fs_error(err: io::Error) -> JSONRPCErrorError {
     match err.kind() {
         io::ErrorKind::NotFound => not_found(err.to_string()),
         io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied => {
@@ -350,6 +542,7 @@ mod tests {
             let request = serde_json::to_value(FsHelperRequest::WriteFile(FsWriteFileParams {
                 path: path.clone(),
                 data_base64: String::new(),
+                follow_symlinks: None,
                 sandbox: None,
             }))?;
             assert_eq!(
